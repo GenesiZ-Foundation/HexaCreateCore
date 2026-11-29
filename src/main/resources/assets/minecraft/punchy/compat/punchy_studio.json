@@ -1,0 +1,14 @@
+{
+  "itemSpecific": {
+    "hexacreatecore:everbook": {
+      "kind": "INGREDIENT",
+      "customAnimation": [
+        {
+          "type": "idle",
+          "name": "everbook_player"
+        }
+      ]
+    }
+  },
+  "customGroups": []
+}

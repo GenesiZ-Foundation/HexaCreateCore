@@ -48,6 +48,21 @@ public class RawGeometry {
     .createCompositeState(false)
   );
 
+  public static final RenderType AMBIANCE_VOLUMETRIC = RenderType.create(
+    "ambiance_volumetric",
+    DefaultVertexFormat.POSITION_COLOR,
+    VertexFormat.Mode.QUADS,
+    65536,
+    false,
+    false,
+    RenderType.CompositeState.builder()
+    .setShaderState(RenderStateShard.POSITION_COLOR_SHADER)
+    .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+    .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+    .setCullState(RenderStateShard.NO_CULL)
+    .createCompositeState(false)
+  );
+
   public static void drawRectangle(VertexConsumer consumer, Matrix4f matrix, float width, float height, int hexColor) {
     float halfW = width / 2.0f;
     float halfH = height / 2.0f;
@@ -340,4 +355,29 @@ public class RawGeometry {
   public static void vertex(VertexConsumer c, Matrix4f m, float x, float y, float z, int r, int g, int b, int a) {
     c.addVertex(m, x, y, z).setColor(r, g, b, a);
   }
+
+  public static final RenderType AMBIANCE_WATER = RenderType.entityTranslucent(
+    net.minecraft.client.renderer.texture.TextureAtlas.LOCATION_BLOCKS
+  );
+
+  public static void texturedVertex(
+    VertexConsumer vc,
+    Matrix4f m,
+    float x, float y, float z,
+    float u, float v,
+    int argb,
+    int light
+  ) {
+    int a = (argb >>> 24) & 0xFF;
+    int r = (argb >> 16) & 0xFF;
+    int g = (argb >> 8) & 0xFF;
+    int b = argb & 0xFF;
+    vc.addVertex(m, x, y, z)
+      .setColor(r, g, b, a)
+      .setUv(u, v)
+      .setOverlay(net.minecraft.client.renderer.texture.OverlayTexture.NO_OVERLAY)
+      .setLight(light)
+      .setNormal(0.0f, 1.0f, 0.0f);
+  }
+
 }

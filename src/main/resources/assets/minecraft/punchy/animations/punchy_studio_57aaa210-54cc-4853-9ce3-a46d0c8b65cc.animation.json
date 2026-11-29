@@ -1,0 +1,65 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "everbook_player": {
+      "animation_length": 0.05,
+      "loop": true,
+      "bones": {
+        "right_arm": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -18.40271,
+                -34.488987,
+                11.729383
+              ]
+            }
+          }
+        },
+        "left_arm": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -12.3318405,
+                37.712425,
+                -12.23206
+              ]
+            }
+          },
+          "position": {
+            "0.0": {
+              "post": [
+                -3.728793,
+                1.0550302,
+                -0.355407
+              ]
+            }
+          }
+        },
+        "itemgrip_right": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -203.9147,
+                -138.41803,
+                -33.21217
+              ]
+            }
+          },
+          "position": {
+            "0.0": {
+              "post": [
+                6.4968753,
+                -5.5519753,
+                -0.9083523
+              ]
+            }
+          }
+        }
+      },
+      "timeline": {
+        "0.0": "use_keyframes_v2;dual_handed;anim_speed_1;"
+      }
+    }
+  }
+}

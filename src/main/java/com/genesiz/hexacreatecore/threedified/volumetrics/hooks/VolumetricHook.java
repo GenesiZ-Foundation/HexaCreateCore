@@ -140,5 +140,38 @@ public final class VolumetricHook {
     );
   }
 
+  public void renderAuroraCurtain(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float ribbonSpan, float curtainHeight,
+    float radialHalfThickness, float waveAmp,
+    float yawRadians, float seedPhase,
+    int radialSegments, int shellCount,
+    float maxProjectionDist, float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderAuroraCurtainVolume(
+      poseStack, bufferSource,
+      centerX, centerY, centerZ,
+      ribbonSpan, curtainHeight,
+      radialHalfThickness, waveAmp,
+      yawRadians, seedPhase,
+      radialSegments, shellCount,
+      maxProjectionDist, timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public void renderCachedGroundVolume(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    double camX, double camY, double camZ,
+    GroundCellCache.CachedCell cell,
+    float maxCamDist, float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderCachedGroundVolume(
+      poseStack, bufferSource,
+      camX, camY, camZ,
+      cell, maxCamDist,
+      timeSeconds, autoFlush
+    );
+  }
+
 }
 

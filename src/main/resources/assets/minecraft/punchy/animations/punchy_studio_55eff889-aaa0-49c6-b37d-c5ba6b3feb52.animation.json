@@ -1,0 +1,74 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "my_animation_2": {
+      "animation_length": 0.05,
+      "loop": true,
+      "bones": {
+        "right_arm": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -0.6478653,
+                -26.63635,
+                8.4173765
+              ]
+            }
+          },
+          "position": {
+            "0.0": {
+              "post": [
+                0.8067142,
+                1.162029,
+                -4.553941
+              ]
+            }
+          }
+        },
+        "left_arm": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -1.4566296,
+                28.361313,
+                -1.9477425
+              ]
+            }
+          },
+          "position": {
+            "0.0": {
+              "post": [
+                -0.52058905,
+                0.8608055,
+                -3.8512754
+              ]
+            }
+          }
+        },
+        "itemgrip_right": {
+          "rotation": {
+            "0.0": {
+              "post": [
+                -17.485584,
+                -20.991936,
+                20.348457
+              ]
+            }
+          },
+          "position": {
+            "0.0": {
+              "post": [
+                2.267508,
+                -1.4775372,
+                1.7969397
+              ]
+            }
+          }
+        }
+      },
+      "timeline": {
+        "0.0": "use_keyframes_v2;dual_handed;anim_speed_1;"
+      }
+    }
+  }
+}

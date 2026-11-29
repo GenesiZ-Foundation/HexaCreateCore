@@ -9,14 +9,28 @@
     "EntityRenderDispatcherMixin",
     "KineticBlockEntityMixin",
     "EnderDragonMixin",
-    "LivingEntityMixin"
+    "LivingEntityMixin",
+    "compat.CommonHooksLadderMixin",
+    "compat.ModConfigSpecGuardMixin",
+    "compat.DeferredHolderGuardMixin"
   ],
   "client": [
     "SoundEngineMixin",
     "BossHealthOverlayMixin",
     "ClientLevelMixin",
     "ItemPropertiesMixin",
-    "HumanoidModelMixin"
+    "HumanoidModelMixin",
+    "compat.SodiumConfigBuilderMixin",
+    "compat.AstralEffectThreedifierMixin",
+    "compat.AstralTileLodMixin",
+    "compat.ClientTickGuardMixin",
+    "compat.AstemirModelLoaderMixin",
+    "compat.VideoSettingsAmbianceMixin",
+    "compat.SodiumOptionsAmbianceMixin",
+    "compat.VanillaLeafSkipMixin",
+    "compat.MutableBlockPosMixin",
+    "compat.ClientBlockChangeAmbianceMixin",
+    "compat.VanillaWaterSkipMixin"
   ],
   "injectors": {
     "defaultRequire": 1
