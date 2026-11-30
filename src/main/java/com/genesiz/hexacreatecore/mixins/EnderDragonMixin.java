@@ -121,6 +121,10 @@ public abstract class EnderDragonMixin extends Mob implements IMhEnderDragon {
   @Unique
   private static final RawAnimation ANIM_SHIELD_STOMP = RawAnimation.begin().thenPlay("shield_stomp");
   @Unique
+  private static final RawAnimation ANIM_WING_FLAP_FORWARD = RawAnimation.begin().thenPlay("wing_flap_forward");
+  @Unique
+  private static final RawAnimation ANIM_WING_CRASH_RIGHT = RawAnimation.begin().thenPlay("wing_crash_right");
+  @Unique
   private static final EntityDataAccessor HEXA_CUSTOM_CLIP =
   SynchedEntityData.defineId(EnderDragon.class, EntityDataSerializers.STRING);
   @Unique
@@ -238,9 +242,16 @@ public abstract class EnderDragonMixin extends Mob implements IMhEnderDragon {
     if (action == DragonAction.SHIELD_STOMP_CLUSTER || action == DragonAction.SHIELD_STOMP_SPREAD) {
       return state.setAndContinue(ANIM_SHIELD_STOMP);
     }
+    if (action == DragonAction.WING_FLAP_FORWARD) {
+      return state.setAndContinue(ANIM_WING_FLAP_FORWARD);
+    }
+    if (action == DragonAction.WING_CRASH_RIGHT) {
+      return state.setAndContinue(ANIM_WING_CRASH_RIGHT);
+    }
     if (mode == DragonPoseMode.REAR_UP) {
       return state.setAndContinue(POSE_REAR_UP);
     }
+
 
     return switch (mode) {
       case GROUND_IDLE -> state.setAndContinue(ANIM_GROUND_IDLE);
@@ -263,16 +274,18 @@ public abstract class EnderDragonMixin extends Mob implements IMhEnderDragon {
     DragonAction action = hexacreatecore$getActiveAction();
 
     boolean grounded = (mode == DragonPoseMode.GROUND_IDLE || mode == DragonPoseMode.GROUND_WALK);
+
     boolean flaringWings = (action == DragonAction.SAFI_ROAR
-      || action == DragonAction.CUSTOM_CLIP
-      || action == DragonAction.DOUBLE_CLAW
-      || action == DragonAction.SHIELD_STOMP_CLUSTER
-      || action == DragonAction.SHIELD_STOMP_SPREAD
-      || action == DragonAction.WING_FLAP_FORWARD
-      || action == DragonAction.WING_FLAP_LEFT
-      || action == DragonAction.WING_FLAP_RIGHT
-      || action == DragonAction.NOVA_CHARGE
-      || action == DragonAction.NOVA_DETONATE);
+    || action == DragonAction.CUSTOM_CLIP
+    || action == DragonAction.DOUBLE_CLAW
+    || action == DragonAction.SHIELD_STOMP_CLUSTER
+    || action == DragonAction.SHIELD_STOMP_SPREAD
+    || action == DragonAction.WING_FLAP_FORWARD
+    || action == DragonAction.WING_FLAP_LEFT
+    || action == DragonAction.WING_FLAP_RIGHT
+    || action == DragonAction.WING_CRASH_RIGHT
+    || action == DragonAction.NOVA_CHARGE
+    || action == DragonAction.NOVA_DETONATE);
 
     if (grounded && !flaringWings) {
       return state.setAndContinue(POSE_WINGS_TUCKED);
@@ -284,20 +297,22 @@ public abstract class EnderDragonMixin extends Mob implements IMhEnderDragon {
   private PlayState hexacreatecore$mouthPredicate(AnimationState state) {
     DragonAction action = hexacreatecore$getActiveAction();
     if (action == DragonAction.FIREBALL_SHORT
-      || action == DragonAction.CUSTOM_CLIP
-      || action == DragonAction.AIR_DASH
-      || action == DragonAction.NOVA_PRE_CHARGE
-      || action == DragonAction.NOVA_CHARGE
-      || action == DragonAction.NOVA_END_CHARGE
-      || action == DragonAction.LANDING
-      || action == DragonAction.SAFI_ROAR
-      || action == DragonAction.TURN_LEFT_90
-      || action == DragonAction.TURN_RIGHT_90
-      || action == DragonAction.CLAW_LEFT
-      || action == DragonAction.CLAW_RIGHT
-      || action == DragonAction.DOUBLE_CLAW
-      || action == DragonAction.SHIELD_STOMP_CLUSTER
-      || action == DragonAction.SHIELD_STOMP_SPREAD) {
+    || action == DragonAction.CUSTOM_CLIP
+    || action == DragonAction.AIR_DASH
+    || action == DragonAction.NOVA_PRE_CHARGE
+    || action == DragonAction.NOVA_CHARGE
+    || action == DragonAction.NOVA_END_CHARGE
+    || action == DragonAction.LANDING
+    || action == DragonAction.SAFI_ROAR
+    || action == DragonAction.TURN_LEFT_90
+    || action == DragonAction.TURN_RIGHT_90
+    || action == DragonAction.CLAW_LEFT
+    || action == DragonAction.CLAW_RIGHT
+    || action == DragonAction.DOUBLE_CLAW
+    || action == DragonAction.SHIELD_STOMP_CLUSTER
+    || action == DragonAction.SHIELD_STOMP_SPREAD
+    || action == DragonAction.WING_FLAP_FORWARD
+    || action == DragonAction.WING_CRASH_RIGHT) {
       return PlayState.STOP;
     }
 

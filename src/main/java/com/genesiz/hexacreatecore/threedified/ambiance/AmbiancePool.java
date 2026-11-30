@@ -17,7 +17,7 @@ import org.joml.Vector3f;
 
 public final class AmbiancePool {
 
-  public static final int MAX_PARTICLES = 420;
+  public static final int MAX_PARTICLES = 840;
   private static final float SPAWN_RADIUS = 15.0f;
   private static final float CULL_RADIUS_SQ = 21.0f * 21.0f;
   private static final float METEOR_SPAWN_RADIUS = 240.0f;
@@ -57,6 +57,7 @@ public final class AmbiancePool {
   private final byte[] renderKind = new byte[MAX_PARTICLES]; // 0 = mote, 1 = tumbling leaf, 2 = shooting-star meteor
 
   private final Vector3f fieldSample = new Vector3f();
+  private final com.genesiz.hexacreatecore.threedified.ambiance.critters.CritterPool critters = new com.genesiz.hexacreatecore.threedified.ambiance.critters.CritterPool();
   private int cursor = 0;
   private float simTicks = 0.0f;
 
@@ -64,32 +65,47 @@ public final class AmbiancePool {
     for (int i = 0; i < MAX_PARTICLES; i++) {
       maxAge[i] = 0;
     }
+    critters.clear();
+    cursor = 0;
+    simTicks = 0.0f;
   }
 
+
   public void tick(ClientLevel level, Vec3 playerEyePos, RandomSource rng) {
+    int totalCap = Math.min(MAX_PARTICLES, AmbianceClientSettings.getMaxAmbianceParticles());
+    if (totalCap <= 0) {
+      clear();
+      return;
+    }
+    int critterCap = totalCap / 4;
+    int activeCap = totalCap - critterCap;
+    critters.tick(level, playerEyePos, rng, critterCap);
+
+    for (int i = activeCap; i < MAX_PARTICLES; i++) {
+      maxAge[i] = 0;
+    }
+
     simTicks += 1.0f;
     BlockPos centerBlock = BlockPos.containing(playerEyePos);
     boolean canSeeSky = level.canSeeSky(centerBlock);
-
+    int spawnsPerTick = Math.max(1, Math.round(SPAWNS_PER_TICK * (activeCap / 420.0f)));
     int spawnedThisTick = 0;
-    for (int i = 0; i < MAX_PARTICLES; i++) {
+
+    for (int i = 0; i < activeCap; i++) {
       if (age[i] >= maxAge[i]) {
         maxAge[i] = 0;
-        if (spawnedThisTick < SPAWNS_PER_TICK) {
+        if (spawnedThisTick < spawnsPerTick) {
           AmbiancePreset preset = AmbiancePreset.resolve(level, centerBlock, rng);
-          spawnOne(level, playerEyePos, canSeeSky, preset, rng);
+          spawnOne(level, playerEyePos, canSeeSky, preset, rng, activeCap);
           spawnedThisTick++;
         }
         continue;
       }
-
       prevX[i] = px[i];
       prevY[i] = py[i];
       prevZ[i] = pz[i];
-
       int nextAge = age[i] + 1;
       age[i] = nextAge;
-
       byte kind = renderKind[i];
       boolean isMeteor = (kind == AmbiancePreset.KIND_METEOR);
       if (isMeteor) {
@@ -97,7 +113,6 @@ public final class AmbiancePool {
         px[i] += vx[i];
         py[i] += vy[i];
         pz[i] += vz[i];
-
         float maxMeteorDistSq = (METEOR_MAX_RADIUS + 200.0f) * (METEOR_MAX_RADIUS + 200.0f);
         double dx = px[i] - playerEyePos.x;
         double dz = pz[i] - playerEyePos.z;
@@ -106,14 +121,11 @@ public final class AmbiancePool {
         }
         continue;
       }
-
       AmbianceFluidField.sampleVelocity(level, px[i], py[i], pz[i], simTicks + phase[i] * 10.0f, canSeeSky, false, fieldSample);
-
       float drag = coupling[i];
       float targetVx = fieldSample.x;
       float targetVy = fieldSample.y;
       float targetVz = fieldSample.z;
-
       if (kind == AmbiancePreset.KIND_LEAF) {
         float flutterT = (nextAge * 0.21f) + phase[i];
         targetVx += Mth.cos(flutterT) * 0.026f;
@@ -129,18 +141,14 @@ public final class AmbiancePool {
         targetVy = -0.034f + fieldSample.y * 0.35f;
         targetVz = fieldSample.z * 0.75f + Mth.sin(swayT) * 0.010f;
       }
-
       fieldSample.set(targetVx, targetVy, targetVz);
       AmbiancePlayerWake.applyParticleWake(kind, px[i], py[i], pz[i], phase[i], fieldSample);
-
       vx[i] = Mth.lerp(drag, vx[i], fieldSample.x);
       vy[i] = (kind == AmbiancePreset.KIND_RAINDROP) ? fieldSample.y : Mth.lerp(drag, vy[i], fieldSample.y);
       vz[i] = Mth.lerp(drag, vz[i], fieldSample.z);
-
       px[i] += vx[i];
       py[i] += vy[i];
       pz[i] += vz[i];
-
       if (kind == AmbiancePreset.KIND_RAINDROP || kind == AmbiancePreset.KIND_SNOW) {
         BlockPos hitPos = BlockPos.containing(px[i], py[i], pz[i]);
         BlockState hitState = level.getBlockState(hitPos);
@@ -148,7 +156,6 @@ public final class AmbiancePool {
           maxAge[i] = 0;
         }
       }
-
       double dx = px[i] - playerEyePos.x;
       double dy = py[i] - playerEyePos.y;
       double dz = pz[i] - playerEyePos.z;
@@ -156,30 +163,24 @@ public final class AmbiancePool {
         maxAge[i] = 0;
       }
     }
-
-    // Guarantee continuous forward spawning even when the pool is full while moving fast
-    while (spawnedThisTick < SPAWNS_PER_TICK) {
+    while (spawnedThisTick < spawnsPerTick) {
       AmbiancePreset preset = AmbiancePreset.resolve(level, centerBlock, rng);
-      spawnOne(level, playerEyePos, canSeeSky, preset, rng);
+      spawnOne(level, playerEyePos, canSeeSky, preset, rng, activeCap);
       spawnedThisTick++;
     }
   }
 
-  private void spawnOne(ClientLevel level, Vec3 center, boolean canSeeSky, AmbiancePreset preset, RandomSource rng) {
+  private void spawnOne(ClientLevel level, Vec3 center, boolean canSeeSky, AmbiancePreset preset, RandomSource rng, int activeCap) {
     if (preset.renderKind == AmbiancePreset.KIND_SNOW && rng.nextFloat() < 0.65f) return;
     if (preset.renderKind == AmbiancePreset.KIND_RAINDROP && rng.nextFloat() < 0.55f) return;
-
-    int slot = findOrRecycleSlot((float) center.x, (float) center.y, (float) center.z);
+    int slot = findOrRecycleSlot((float) center.x, (float) center.y, (float) center.z, activeCap);
     if (slot < 0) return;
-
     float sx;
     float sy;
     float sz;
-
     if (preset.isMeteor()) {
       float angle = rng.nextFloat() * Mth.TWO_PI;
       float bandRoll = rng.nextFloat();
-
       float horizDist;
       float oy;
       if (bandRoll < 0.20f) {
@@ -192,18 +193,16 @@ public final class AmbiancePool {
         horizDist = Mth.lerp(rng.nextFloat(), METEOR_MIN_RADIUS, METEOR_MAX_RADIUS);
         oy = -Mth.lerp(rng.nextFloat(), 200.0f, 380.0f);
       }
-
       sx = (float) center.x + Mth.cos(angle) * horizDist;
       sy = (float) center.y + oy;
       sz = (float) center.z + Mth.sin(angle) * horizDist;
     } else {
-      // Bias 70% of spawns into a forward cone ahead of the player so moving never leaves an empty void
       var player = net.minecraft.client.Minecraft.getInstance().player;
       float ox;
       float oz;
       if (player != null && rng.nextFloat() < 0.70f) {
         float yawRad = (float) Math.toRadians(player.getYRot());
-        float spread = (rng.nextFloat() - 0.5f) * 2.4f; // ~138 degree forward arc
+        float spread = (rng.nextFloat() - 0.5f) * 2.4f;
         float dirAngle = yawRad + spread;
         float dist = Mth.lerp(rng.nextFloat(), 3.0f, SPAWN_RADIUS);
         ox = -Mth.sin(dirAngle) * dist;
@@ -212,19 +211,16 @@ public final class AmbiancePool {
         ox = (rng.nextFloat() * 2.0f - 1.0f) * SPAWN_RADIUS;
         oz = (rng.nextFloat() * 2.0f - 1.0f) * SPAWN_RADIUS;
       }
-
       float oy = (rng.nextFloat() * 2.0f - 0.55f) * (SPAWN_RADIUS * 0.65f);
       if (preset == AmbiancePreset.HOT_GROUND_DUST || preset == AmbiancePreset.DESERT_SAND) {
         oy = Mth.lerp(rng.nextFloat(), -3.0f, preset == AmbiancePreset.DESERT_SAND ? 6.5f : 3.2f);
       } else if (preset.renderKind == AmbiancePreset.KIND_SNOW) {
         oy = Mth.lerp(rng.nextFloat(), 3.0f, 15.0f);
       }
-
       sx = (float) center.x + ox;
       sy = (float) center.y + oy;
       sz = (float) center.z + oz;
     }
-
     if (preset.isLeaf() || preset.isCanopyRain()) {
       BlockPos probe = BlockPos.containing(sx, sy + 3.0f, sz);
       boolean foundLeaf = false;
@@ -249,11 +245,9 @@ public final class AmbiancePool {
         return;
       }
     }
-
     px[slot] = prevX[slot] = sx;
     py[slot] = prevY[slot] = sy;
     pz[slot] = prevZ[slot] = sz;
-
     AmbianceFluidField.sampleVelocity(level, sx, sy, sz, simTicks, canSeeSky, preset.isMeteor(), fieldSample);
     if (preset.isMeteor()) {
       float speedScale = Mth.lerp(rng.nextFloat(), 0.90f, 1.30f);
@@ -278,16 +272,13 @@ public final class AmbiancePool {
       rgb[slot] = (rng.nextBoolean() ? preset.primaryColor : preset.secondaryColor) & 0x00FFFFFF;
       tailScale[slot] = 1.0f;
     }
-
     int baseLife = Mth.nextInt(rng, preset.minLifeTicks, preset.maxLifeTicks);
     if (preset.isMeteor()) {
       float lifeMultiplier = Mth.lerp(rng.nextFloat(), 1.0f, 3.0f);
       baseLife = Math.round(baseLife * lifeMultiplier);
     }
-
     float baseSize = Mth.lerp(rng.nextFloat(), preset.minSize, preset.maxSize);
     size[slot] = preset.isMeteor() ? baseSize : Math.max(0.013f, baseSize * 0.5f);
-
     phase[slot] = rng.nextFloat() * Mth.TWO_PI;
     coupling[slot] = preset.fluidCoupling * (0.8f + rng.nextFloat() * 0.4f);
     age[slot] = 0;
@@ -295,14 +286,13 @@ public final class AmbiancePool {
     renderKind[slot] = preset.renderKind;
   }
 
-  private int findOrRecycleSlot(float cx, float cy, float cz) {
+  private int findOrRecycleSlot(float cx, float cy, float cz, int activeCap) {
     int furthestIdx = -1;
     float furthestDistSq = -1.0f;
-
-    for (int k = 0; k < MAX_PARTICLES; k++) {
-      int idx = (cursor + k) % MAX_PARTICLES;
+    for (int k = 0; k < activeCap; k++) {
+      int idx = (cursor + k) % activeCap;
       if (maxAge[idx] <= 0) {
-        cursor = (idx + 1) % MAX_PARTICLES;
+        cursor = (idx + 1) % activeCap;
         return idx;
       }
       if (renderKind[idx] != AmbiancePreset.KIND_METEOR) {
@@ -320,51 +310,50 @@ public final class AmbiancePool {
   }
 
   public void render(VertexConsumer consumer, Matrix4f poseMat, Camera camera, float partialTick) {
+    int totalCap = Math.min(MAX_PARTICLES, AmbianceClientSettings.getMaxAmbianceParticles());
+    if (totalCap <= 0) return;
+    int critterCap = totalCap / 4;
+    int activeCap = totalCap - critterCap;
+
+    critters.render(consumer, poseMat, camera, partialTick, critterCap);
+
     Vec3 camPos = camera.getPosition();
     Quaternionf camRot = camera.rotation();
     Quaternionf cubeRot = new Quaternionf();
-
     Vector3f right = new Vector3f(1.0f, 0.0f, 0.0f).rotate(camRot);
     Vector3f axisA = new Vector3f();
     Vector3f axisB = new Vector3f();
     Vector3f velDir = new Vector3f();
     Vector3f sideVec = new Vector3f();
 
-    for (int i = 0; i < MAX_PARTICLES; i++) {
+    for (int i = 0; i < activeCap; i++) {
       int life = maxAge[i];
       if (life <= 0) continue;
-
       float rx = Mth.lerp(partialTick, prevX[i], px[i]) - (float) camPos.x;
       float ry = Mth.lerp(partialTick, prevY[i], py[i]) - (float) camPos.y;
       float rz = Mth.lerp(partialTick, prevZ[i], pz[i]) - (float) camPos.z;
-
       float s = size[i];
       byte kind = renderKind[i];
       float lodRadius = (kind == 2) ? (4.5f * tailScale[i]) : (s * 2.5f);
       float lod = ThreedifiedLod.computeScreenLod(poseMat, rx, ry, rz, lodRadius);
       if (lod <= 0.0f) continue;
-
       float lifeProg = (age[i] + partialTick) / (float) life;
       float fadeIn = Mth.clamp(lifeProg * 7.0f, 0.0f, 1.0f);
       float fadeOut = Mth.clamp((1.0f - lifeProg) * 3.5f, 0.0f, 1.0f);
-
       if (kind == 2) {
         velDir.set(vx[i], vy[i], vz[i]);
         float speed = velDir.length();
         if (speed < 1.0e-4f) continue;
         velDir.div(speed);
-
         sideVec.set(rx, ry, rz).cross(velDir);
         if (sideVec.lengthSquared() < 1.0e-5f) {
           sideVec.set(right);
         } else {
           sideVec.normalize();
         }
-
         float flashEnvelope = fadeIn * fadeOut;
         int headAlpha = Math.round(255.0f * flashEnvelope);
         if (headAlpha <= 4) continue;
-
         float dist = Mth.sqrt(rx * rx + ry * ry + rz * rz);
         float distScale = Mth.clamp(dist / 220.0f, 1.0f, 2.6f);
         float baseTail = Mth.clamp(speed * (2.6f + flashEnvelope * 2.2f), 3.2f, 6.5f) * distScale;
@@ -372,7 +361,6 @@ public final class AmbiancePool {
         float minScreenWidth = dist * 0.0024f;
         float headHalfW = Math.max(s * (1.15f + 0.55f * flashEnvelope), minScreenWidth);
         float tailHalfW = headHalfW * 0.10f;
-
         pushTaperedMeteor(
           consumer, poseMat,
           rx, ry, rz,
@@ -384,14 +372,12 @@ public final class AmbiancePool {
         int alpha = Math.round(210.0f * fadeIn * fadeOut * Mth.clamp(lod * 1.4f, 0.25f, 1.0f));
         if (alpha <= 4) continue;
         int color = (alpha << 24) | rgb[i];
-
         float spin = (age[i] + partialTick) * 0.18f + phase[i];
         float tilt = Mth.sin(spin * 0.7f) * 0.85f;
         float cosS = Mth.cos(spin);
         float sinS = Mth.sin(spin);
         float cosT = Mth.cos(tilt);
         float sinT = Mth.sin(tilt);
-
         axisA.set(cosS * s, sinT * (s * 0.65f), sinS * s);
         axisB.set(-sinS * cosT * (s * 0.75f), cosT * (s * 0.75f), cosS * cosT * (s * 0.75f));
         pushQuad(consumer, poseMat, rx, ry, rz, axisA, axisB, color);
@@ -399,19 +385,16 @@ public final class AmbiancePool {
         int alpha = Math.round(185.0f * fadeIn * fadeOut * Mth.clamp(lod * 1.4f, 0.30f, 1.0f));
         if (alpha <= 4) continue;
         int color = (alpha << 24) | rgb[i];
-
         velDir.set(vx[i], vy[i], vz[i]);
         float speed = velDir.length();
         if (speed < 1.0e-4f) continue;
         velDir.div(speed);
-
         sideVec.set(rx, ry, rz).cross(velDir);
         if (sideVec.lengthSquared() < 1.0e-5f) {
           sideVec.set(right);
         } else {
           sideVec.normalize();
         }
-
         float dropHalfLen = Mth.clamp(speed * 0.65f, 0.08f, 0.24f);
         axisA.set(sideVec).mul(s * 0.55f);
         axisB.set(velDir).mul(dropHalfLen);
@@ -419,15 +402,12 @@ public final class AmbiancePool {
       } else {
         int alpha = Math.round(185.0f * fadeIn * fadeOut * Mth.clamp(lod * 1.4f, 0.25f, 1.0f));
         if (alpha <= 4) continue;
-
         float rotY = (age[i] + partialTick) * 0.045f + phase[i];
         float rotX = Mth.sin(rotY * 0.75f + phase[i]) * 0.65f;
         cubeRot.identity().rotateY(rotY).rotateX(rotX);
-
         axisA.set(s, 0.0f, 0.0f).rotate(cubeRot);
         axisB.set(0.0f, s, 0.0f).rotate(cubeRot);
         velDir.set(0.0f, 0.0f, s).rotate(cubeRot);
-
         pushCube(consumer, poseMat, rx, ry, rz, axisA, axisB, velDir, rgb[i], alpha);
       }
     }

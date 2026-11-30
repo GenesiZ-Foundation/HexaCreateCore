@@ -1,6 +1,7 @@
 package com.genesiz.hexacreatecore.threedified.shaders.hooks;
 
 import com.genesiz.hexacreatecore.threedified.RawGeometry;
+import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceClientSettings;
 import com.genesiz.hexacreatecore.threedified.shaders.dictionaries.GrassWindShaderDictionary;
 import com.genesiz.hexacreatecore.threedified.shaders.dictionaries.ShaderDictionary;
 import com.mojang.blaze3d.systems.RenderSystem;
@@ -45,6 +46,14 @@ public final class GrassWindSurfaceHook {
     Camera camera,
     float timeSeconds
   ) {
+    float maxDist = AmbianceClientSettings.getGrassWindRadius();
+    if (maxDist <= 0.0f) {
+      if (!CHUNKS.isEmpty()) CHUNKS.clear();
+      return;
+    }
+    float maxDistSq = maxDist * maxDist;
+    float farMergeSq = (maxDist * 0.45f) * (maxDist * 0.45f);
+
     if (level != cachedLevel) {
       CHUNKS.clear();
       cachedLevel = level;
@@ -52,8 +61,6 @@ public final class GrassWindSurfaceHook {
     if (CHUNKS.size() > 256) {
       CHUNKS.clear();
     }
-
-    // Speed up wind ripples slightly during rain/storms
     float windTime = timeSeconds;
     if (level.isRaining()) windTime *= 1.35f;
     if (level.isThundering()) windTime *= 1.25f;
@@ -61,7 +68,7 @@ public final class GrassWindSurfaceHook {
     Vec3 camPos = camera.getPosition();
     int centerChunkX = Mth.floor(camPos.x) >> 4;
     int centerChunkZ = Mth.floor(camPos.z) >> 4;
-    int chunkRadius = Mth.ceil(MAX_DIST / CHUNK_SIZE);
+    int chunkRadius = Mth.ceil(maxDist / CHUNK_SIZE);
 
     Vector3f look = camera.getLookVector();
     float lookHorizSq = look.x * look.x + look.z * look.z;
@@ -79,14 +86,11 @@ public final class GrassWindSurfaceHook {
     for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
       int cz = centerChunkZ + dz;
       float chunkRelZ = (cz * CHUNK_SIZE + 8.0f) - (float) camPos.z;
-
       for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
         int cx = centerChunkX + dx;
         float chunkRelX = (cx * CHUNK_SIZE + 8.0f) - (float) camPos.x;
-
         float chunkDistSq = chunkRelX * chunkRelX + chunkRelZ * chunkRelZ;
-        if (chunkDistSq > (MAX_DIST + 12.0f) * (MAX_DIST + 12.0f)) continue;
-
+        if (chunkDistSq > (maxDist + 12.0f) * (maxDist + 12.0f)) continue;
         if (checkCone && chunkDistSq > 324.0f) {
           float dot = chunkRelX * fwdX + chunkRelZ * fwdZ;
           if (dot < 0.0f && (dot * dot) > (0.28f * chunkDistSq)) continue;
@@ -116,33 +120,34 @@ public final class GrassWindSurfaceHook {
         int baseWorldX = cx << 4;
         int baseWorldZ = cz << 4;
         short[] packed = chunk.packedBlocks;
-
         for (int i = 0; i < chunk.count; i++) {
           int entry = packed[i] & 0xFFFF;
           int lx = entry & 0xF;
           int lz = (entry >> 4) & 0xF;
           int wy = chunk.minY + ((entry >> 8) & 0xFF);
-
           int wx = baseWorldX + lx;
           int wz = baseWorldZ + lz;
 
           float x0 = (float) (wx - camPos.x);
           float z0 = (float) (wz - camPos.z);
           float dSq = x0 * x0 + z0 * z0;
-          if (dSq >= MAX_DIST_SQ) continue;
+          if (dSq >= maxDistSq) continue;
+
+          boolean farMerge = dSq > farMergeSq;
+          if (farMerge && (((lx & 1) != 0) || ((lz & 1) != 0))) continue;
 
           float yTop = (float) ((wy + 1) - camPos.y) + 0.008f;
           if (Math.abs(yTop) > 28.0f) continue;
 
-          float radialT = Mth.sqrt(dSq) / MAX_DIST;
+          float radialT = Mth.sqrt(dSq) / maxDist;
           int col = dict.sampleArgb(wx + 0.5f, wz + 0.5f, WIND_ANGLE, radialT, windTime);
           int halfAlpha = (col >>> 25);
           if (halfAlpha == 0) continue;
           col = (col & 0x00FFFFFF) | (halfAlpha << 24);
 
-          float x1 = x0 + 1.0f;
-          float z1 = z0 + 1.0f;
-
+          float span = farMerge ? 2.0f : 1.0f;
+          float x1 = x0 + span;
+          float z1 = z0 + span;
           RawGeometry.vertex(vc, mat, x1, yTop, z1, col);
           RawGeometry.vertex(vc, mat, x0, yTop, z1, col);
           RawGeometry.vertex(vc, mat, x0, yTop, z0, col);
@@ -175,21 +180,23 @@ public final class GrassWindSurfaceHook {
       for (int lx = 0; lx < 16; lx++) {
         int wx = baseX + lx;
         int topY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz);
-        cursor.set(wx, topY - 1, wz);
+        int minScanY = Math.max(level.getMinBuildHeight() + 1, topY - 40);
 
         int foundY = Integer.MIN_VALUE;
-        int steps = 0;
-        while (steps < 5 && cursor.getY() > level.getMinBuildHeight()) {
+        for (int wy = topY - 1; wy >= minScanY; wy--) {
+          cursor.set(wx, wy, wz);
           BlockState state = level.getBlockState(cursor);
+          if (state.isAir()) continue;
+          if (!state.getFluidState().isEmpty()) break;
+
           if (state.is(Blocks.GRASS_BLOCK)) {
-            foundY = cursor.getY();
+            foundY = wy;
             break;
           }
-          if (state.isSolidRender(level, cursor) || !state.getFluidState().isEmpty()) {
-            break;
+          if (state.is(net.minecraft.tags.BlockTags.LEAVES) || state.is(net.minecraft.tags.BlockTags.LOGS) || !state.canOcclude()) {
+            continue;
           }
-          cursor.move(0, -1, 0);
-          steps++;
+          break;
         }
 
         int idx = (lz << 4) | lx;

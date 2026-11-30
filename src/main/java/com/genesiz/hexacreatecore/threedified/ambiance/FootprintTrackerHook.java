@@ -70,6 +70,7 @@ public final class FootprintTrackerHook {
    */
   @SubscribeEvent
   public static void onRenderPlayerPost(RenderPlayerEvent.Post event) {
+    if (AmbianceClientSettings.getFootprintRadiusMeters() <= 0) return;
     Player player = event.getEntity();
     if (!(player instanceof AbstractClientPlayer clientPlayer)) return;
     if (!(player.level() instanceof ClientLevel level)) return;
@@ -237,7 +238,7 @@ public final class FootprintTrackerHook {
           return y + (layers * 0.125);
         }
         if (state.is(net.minecraft.tags.BlockTags.WOOL_CARPETS)
-            || state.getBlock() instanceof net.minecraft.world.level.block.CarpetBlock) {
+        || state.getBlock() instanceof net.minecraft.world.level.block.CarpetBlock) {
           return y + 0.0625;
         }
 
@@ -284,6 +285,13 @@ public final class FootprintTrackerHook {
     Camera camera,
     float partialTick
   ) {
+    float maxDist = AmbianceClientSettings.getFootprintRadius();
+    if (maxDist <= 0.0f) {
+      if (cachedLevel != null) clear();
+      return;
+    }
+    float maxRenderDistSq = maxDist * maxDist;
+
     if (level != cachedLevel) {
       clear();
       cachedLevel = level;
@@ -310,13 +318,14 @@ public final class FootprintTrackerHook {
       float ry = (float) (FP_Y[i] - camPos.y);
       float rz = (float) (FP_Z[i] - camPos.z);
       float distSq = rx * rx + ry * ry + rz * rz;
-      if (distSq >= MAX_RENDER_DIST_SQ) continue;
-      // Smooth fade over the footprint's lifetime + distance fade
+      if (distSq >= maxRenderDistSq) continue;
+
       float lifeT = 1.0f - (age / maxLife);
       float fade = lifeT * (0.45f + 0.55f * lifeT);
-      float distFade = Mth.clamp(1.0f - (distSq / MAX_RENDER_DIST_SQ), 0.0f, 1.0f);
+      float distFade = Mth.clamp(1.0f - (distSq / maxRenderDistSq), 0.0f, 1.0f);
       int alpha = Math.round(135.0f * fade * distFade);
       if (alpha <= 2) continue;
+
       if (!anyRendered) {
         anyRendered = true;
         RenderSystem.enableDepthTest();
@@ -330,21 +339,8 @@ public final class FootprintTrackerHook {
       float yaw = FP_YAW_RAD[i];
       float sinY = Mth.sin(yaw);
       float cosY = Mth.cos(yaw);
-      // Forward (toe) and right axes of the foot
-      float fwdX = sinY;
-      float fwdZ = cosY;
-      float rightX = cosY;
-      float rightZ = -sinY;
-
-      // Exact Minecraft 4x4-pixel player leg sole (0.25 x 0.25 blocks -> halfW = 0.125f)
       float halfW = 0.125f;
-      emitFootQuad(
-        vc, mat, rx, ry, rz,
-        fwdX, fwdZ, rightX, rightZ,
-        halfW, halfW,
-        -halfW, halfW,
-        col
-      );
+      emitFootQuad(vc, mat, rx, ry, rz, sinY, cosY, cosY, -sinY, halfW, halfW, -halfW, halfW, col);
     }
     if (anyRendered) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
@@ -354,6 +350,7 @@ public final class FootprintTrackerHook {
       RenderSystem.enableCull();
     }
   }
+
   private static void emitFootQuad(
     VertexConsumer vc, Matrix4f mat,
     float cx, float cy, float cz,

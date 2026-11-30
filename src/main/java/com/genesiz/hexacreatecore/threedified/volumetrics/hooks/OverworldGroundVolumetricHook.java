@@ -29,18 +29,15 @@ public final class OverworldGroundVolumetricHook {
     float maxCamDist = BASE_MAX_CAM_DIST * distMult;
     float maxCamDistSq = maxCamDist * maxCamDist;
     int gridRadius = Mth.ceil(maxCamDist / GroundCellCache.CELL_SPACING) + 1;
-
     Vec3 camPos = camera.getPosition();
     int centerCellX = Mth.floor(camPos.x / GroundCellCache.CELL_SPACING);
     int centerCellZ = Mth.floor(camPos.z / GroundCellCache.CELL_SPACING);
-
     Vector3f look = camera.getLookVector();
     float lookHorizSq = look.x * look.x + look.z * look.z;
     boolean checkCone = lookHorizSq > 0.08f;
     float invLookHoriz = checkCone ? Mth.invSqrt(lookHorizSq) : 0.0f;
     float fwdX = look.x * invLookHoriz;
     float fwdZ = look.z * invLookHoriz;
-
     GroundCellCache.beginFrame(level, 48);
     double maxYDelta = Math.max(96.0, maxCamDist * 0.65);
     float halfCell = GroundCellCache.CELL_SPACING * 0.5f;
@@ -50,28 +47,24 @@ public final class OverworldGroundVolumetricHook {
     for (int dz = -gridRadius; dz <= gridRadius; dz++) {
       int cellZ = centerCellZ + dz;
       float approxRelZ = (cellZ * GroundCellCache.CELL_SPACING + halfCell) - (float) camPos.z;
-
       for (int dx = -gridRadius; dx <= gridRadius; dx++) {
         int cellX = centerCellX + dx;
         float approxRelX = (cellX * GroundCellCache.CELL_SPACING + halfCell) - (float) camPos.x;
-
         float distSq = approxRelX * approxRelX + approxRelZ * approxRelZ;
         if (distSq >= outerBoundSq) continue;
-
-        // Wide ~125-degree view-cone cull so peripheral patches at high FOV never pop out
         if (checkCone && distSq > 625.0f) {
           float dot = approxRelX * fwdX + approxRelZ * fwdZ;
           if (dot < 0.0f && (dot * dot) > (0.33f * distSq)) {
             continue;
           }
         }
-
         GroundCellCache.CachedCell cell = GroundCellCache.getOrBuild(level, cellX, cellZ);
         if (cell == null || cell.isEmpty()) continue;
 
         float relX = (float) (cell.worldX - camPos.x);
         float relZ = (float) (cell.worldZ - camPos.z);
         if ((relX * relX + relZ * relZ) >= maxCamDistSq) continue;
+        if (checkCone && (relX * fwdX + relZ * fwdZ) < -(cell.radius + 2.0f)) continue;
         if (Math.abs(cell.surfaceY - camPos.y) > maxYDelta) continue;
 
         if (!anyRendered) {
@@ -82,7 +75,6 @@ public final class OverworldGroundVolumetricHook {
           RenderSystem.disableCull();
           RenderSystem.depthMask(false);
         }
-
         UnifiedVolumetricEngine.renderCachedGroundVolume(
           poseStack, bufferSource,
           camPos.x, camPos.y, camPos.z,
@@ -92,7 +84,6 @@ public final class OverworldGroundVolumetricHook {
         );
       }
     }
-
     if (anyRendered) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
         bs.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);

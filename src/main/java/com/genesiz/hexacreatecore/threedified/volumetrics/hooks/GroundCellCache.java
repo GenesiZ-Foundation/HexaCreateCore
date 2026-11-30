@@ -77,12 +77,20 @@ public final class GroundCellCache {
 
     int surfaceY = level.getHeight(Heightmap.Types.WORLD_SURFACE, worldX, worldZ);
     if (surfaceY <= level.getMinBuildHeight() + 1) {
-      // Chunk heightmap hasn't synced yet — retry next frame without caching EMPTY
       return null;
     }
 
+    BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+    int groundBlockY = com.genesiz.hexacreatecore.threedified.ambiance.NaturalGroundClassifier
+      .findNaturalSurfaceY(level, worldX, worldZ, 40, probe);
+
     frameBuildBudget--;
-    CachedCell built = buildCell(level, cellX, cellZ, hash, worldX, worldZ, surfaceY);
+    if (groundBlockY == Integer.MIN_VALUE) {
+      CELLS.put(key, CachedCell.EMPTY);
+      return CachedCell.EMPTY;
+    }
+
+    CachedCell built = buildCell(level, cellX, cellZ, hash, worldX, worldZ, groundBlockY + 1);
     CELLS.put(key, built);
     return built;
   }
@@ -345,23 +353,13 @@ public final class GroundCellCache {
     h = h ^ (h >>> 31);
     return ((h >>> 40) & 0xFFFFFFL) / (float) 0x1000000L;
   }
+
   private static short findSolidGroundY(ClientLevel level, int wx, int wz, BlockPos.MutableBlockPos cursor) {
-    int topY = level.getHeight(Heightmap.Types.WORLD_SURFACE, wx, wz);
-    cursor.set(wx, topY - 1, wz);
-    int steps = 0;
-    while (steps < 5 && cursor.getY() > level.getMinBuildHeight()) {
-      BlockState state = level.getBlockState(cursor);
-      if (state.isSolidRender(level, cursor)) {
-        return (short) cursor.getY();
-      }
-      if (!state.getFluidState().isEmpty()) {
-        return Short.MIN_VALUE;
-      }
-      cursor.move(0, -1, 0);
-      steps++;
-    }
-    return Short.MIN_VALUE;
+    int y = com.genesiz.hexacreatecore.threedified.ambiance.NaturalGroundClassifier
+      .findNaturalSurfaceY(level, wx, wz, 40, cursor);
+    return (y == Integer.MIN_VALUE) ? Short.MIN_VALUE : (short) y;
   }
+
   public static final class CachedCell {
     public static final CachedCell EMPTY = new CachedCell(null, 0, 0, 0, 0.0f, 0.0f, 0.0f, null, null, null);
     public final VolumetricDictionary dictionary;

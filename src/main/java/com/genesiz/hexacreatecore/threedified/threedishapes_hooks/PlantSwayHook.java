@@ -49,10 +49,15 @@ public final class PlantSwayHook {
   TagKey.create(Registries.BLOCK, ResourceLocation.fromNamespaceAndPath("c", "mushrooms"));
   private static final TagKey<Block> TAG_MC_MUSHROOMS =
   TagKey.create(Registries.BLOCK, ResourceLocation.withDefaultNamespace("mushrooms"));
+  private static final int WIND_SUBCELLS = 16;
+  private static final float[] CHUNK_WIND_X = new float[WIND_SUBCELLS];
+  private static final float[] CHUNK_WIND_Z = new float[WIND_SUBCELLS];
+
 
   private static final Vector3f FLUID_SAMPLE = new Vector3f();
   private static final PlantMesh[] EMPTY_PLANTS =
 (PlantMesh[]) java.lang.reflect.Array.newInstance(PlantMesh.class, 0);
+  private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet();
 
   private static final Map<Long, CachedPlantChunk> CHUNK_CACHE = new HashMap<>(128);
   private static volatile LongSet suppressedPlantBlocks = LongSets.EMPTY_SET;
@@ -62,8 +67,12 @@ public final class PlantSwayHook {
   private static double lastEvalX = Double.NaN;
   private static double lastEvalY = Double.NaN;
   private static double lastEvalZ = Double.NaN;
+  private static float lastLookX = Float.NaN;
+  private static float lastLookZ = Float.NaN;
+
   private static float lastPlantRadius = -1.0f;
   private static int lastMaxPlants = -1;
+
 
   private PlantSwayHook() {}
 
@@ -95,6 +104,18 @@ public final class PlantSwayHook {
     }
   }
 
+  private static void flushPendingSectionRebuilds(int maxPerFrame) {
+    if (PENDING_DIRTY_SECTIONS.isEmpty()) return;
+    var it = PENDING_DIRTY_SECTIONS.iterator();
+    int rebuilt = 0;
+    while (it.hasNext() && rebuilt < maxPerFrame) {
+      long sec = it.nextLong();
+      it.remove();
+      SodiumSectionRebuildHelper.markSectionDirtyImmediate(SectionPos.x(sec), SectionPos.y(sec), SectionPos.z(sec));
+      rebuilt++;
+    }
+  }
+
   public static void clear() {
     CHUNK_CACHE.clear();
     suppressedPlantBlocks = LongSets.EMPTY_SET;
@@ -117,33 +138,31 @@ public final class PlantSwayHook {
     if (swayRadius <= 0.0f || maxPlants <= 0) {
       if (!suppressedPlantBlocks.isEmpty()) {
         suppressedPlantBlocks = LongSets.EMPTY_SET;
-        for (long sec : dirtySections) {
-          SodiumSectionRebuildHelper.markSectionDirtyImmediate(SectionPos.x(sec), SectionPos.y(sec), SectionPos.z(sec));
-        }
+        PENDING_DIRTY_SECTIONS.addAll(dirtySections);
         dirtySections.clear();
       }
+      flushPendingSectionRebuilds(4);
       lastPlantRadius = 0.0f;
       return;
     }
 
     int chunkRadius = Math.max(1, Mth.ceil(swayRadius / 16.0f));
-
     if (level != cachedLevel) {
-      CHUNK_CACHE.clear();
-      suppressedPlantBlocks = LongSets.EMPTY_SET;
-      dirtySections.clear();
+      clear();
       cachedLevel = level;
-      lastEvalX = Double.NaN;
     }
     if (CHUNK_CACHE.size() > 256) {
       CHUNK_CACHE.clear();
+      lastEvalX = Double.NaN;
     }
+
+    flushPendingSectionRebuilds(2);
 
     Vec3 camPos = camera.getPosition();
     int centerChunkX = Mth.floor(camPos.x) >> 4;
     int centerChunkZ = Mth.floor(camPos.z) >> 4;
 
-    int buildBudget = 2;
+    int buildBudget = 1;
     for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
       int cz = centerChunkZ + dz;
       for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
@@ -163,7 +182,7 @@ public final class PlantSwayHook {
     double moveDy = camPos.y - lastEvalY;
     double moveDz = camPos.z - lastEvalZ;
     float moveSpeed = AmbiancePlayerWake.horizSpeed;
-    double evalThresholdSq = (moveSpeed > 0.65f) ? 36.0 : 6.25;
+    double evalThresholdSq = (moveSpeed > 0.65f) ? 64.0 : 12.25;
     if (Double.isNaN(lastEvalX) || lastPlantRadius != swayRadius || lastMaxPlants != maxPlants
         || (moveDx * moveDx + moveDy * moveDy + moveDz * moveDz) >= evalThresholdSq) {
       lastEvalX = camPos.x;
@@ -181,10 +200,7 @@ public final class PlantSwayHook {
     float fwdX = look.x * invLookHoriz;
     float fwdZ = look.z * invLookHoriz;
 
-    BlockPos playerBlock = BlockPos.containing(camPos);
-    boolean canSeeSky = level.canSeeSky(playerBlock);
-
-    boolean anyRendered = false;
+    boolean canSeeSky = level.canSeeSky(BlockPos.containing(camPos));
     VertexConsumer vc = null;
     Matrix4f mat = poseStack.last().pose();
 
@@ -200,84 +216,121 @@ public final class PlantSwayHook {
     for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
       int cz = centerChunkZ + dz;
       float chunkRelZ = (cz * 16 + 8.0f) - (float) camPos.z;
-
       for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
         int cx = centerChunkX + dx;
         float chunkRelX = (cx * 16 + 8.0f) - (float) camPos.x;
-
         float chunkDistSq = chunkRelX * chunkRelX + chunkRelZ * chunkRelZ;
         if (checkCone && chunkDistSq > 225.0f) {
           float dot = chunkRelX * fwdX + chunkRelZ * fwdZ;
           if (dot < 0.0f && (dot * dot) > (0.22f * chunkDistSq)) continue;
         }
-
         long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
         CachedPlantChunk cached = CHUNK_CACHE.get(key);
         if (cached == null || cached.plants.length == 0) continue;
 
-        for (PlantMesh plant : cached.plants) {
-          if (!plant.active) continue;
-
-          float relX = (float) (plant.worldX + 0.5 - camPos.x);
-          float relZ = (float) (plant.worldZ + 0.5 - camPos.z);
-          float hDistSq = relX * relX + relZ * relZ;
-          if (checkCone && hDistSq > 16.0f) {
-            float dot = relX * fwdX + relZ * fwdZ;
-            if (dot < 0.0f && (dot * dot) > (0.18f * hDistSq)) continue;
-          }
-
-          if (!anyRendered) {
-            anyRendered = true;
-            vc = bufferSource.getBuffer(RenderType.cutoutMipped());
-          }
-
-          AmbianceFluidField.sampleVelocity(
-            level,
-            plant.worldX + 0.5f, plant.baseY + 0.5f, plant.worldZ + 0.5f,
-            simTicks + plant.phaseOffset,
-            canSeeSky, false,
-            FLUID_SAMPLE
-          );
-
-          float gust = 0.72f + 0.28f * Mth.sin(simTicks * 0.14f + plant.phaseOffset);
-          float windX;
-          float windZ;
-          if (plant.isKelp) {
-            windX = Mth.sin(simTicks * 0.065f + plant.phaseOffset) * 0.14f + FLUID_SAMPLE.x * 0.45f;
-            windZ = Mth.cos(simTicks * 0.055f + plant.phaseOffset * 1.3f) * 0.14f + FLUID_SAMPLE.z * 0.45f;
-          } else {
-            windX = Mth.clamp(FLUID_SAMPLE.x * 1.35f * gust, -0.14f, 0.14f);
-            windZ = Mth.clamp(FLUID_SAMPLE.z * 1.35f * gust, -0.14f, 0.14f);
-          }
-          float pushX = 0.0f;
-          float pushZ = 0.0f;
-          if (hasWake) {
-            float pdx = (plant.worldX + 0.5f) - pX;
-            float pdz = (plant.worldZ + 0.5f) - pZ;
-            float brushR = plant.isKelp ? 3.8f : 3.2f;
-            float brushDistSq = pdx * pdx + pdz * pdz;
-
-            if (brushDistSq < brushR * brushR) {
-              float plantTopY = plant.baseY + plant.totalHeight;
-              float playerTopY = pFeetY + 1.85f;
-              if (playerTopY >= plant.baseY - 0.2f && pFeetY <= plantTopY + 0.35f) {
-                float hDist = Mth.sqrt(Math.max(1.0e-4f, brushDistSq));
-                float prox = 1.0f - (hDist / brushR);
-                float bendStrength = prox * prox * (plant.isKelp ? 0.52f : 0.44f) * wakeMult * (0.75f + Math.min(0.85f, pSpeed * 2.2f));
-                float invD = 1.0f / hDist;
-                pushX = (pdx * invD) * bendStrength + pVx * (0.55f * prox);
-                pushZ = (pdz * invD) * bendStrength + pVz * (0.55f * prox);
-              }
-            }
-          }
-          emitBentPlantQuads(vc, mat, plant, camPos.x, camPos.y, camPos.z, windX, windZ, pushX, pushZ, simTicks);
-        }
+        vc = renderChunkPlants(
+          bufferSource, vc, mat, level, cached.plants, cx, cz,
+          camPos.x, camPos.y, camPos.z, checkCone, fwdX, fwdZ,
+          canSeeSky, simTicks, hasWake, wakeMult, pX, pFeetY, pZ, pVx, pVz, pSpeed
+        );
       }
     }
-    if (anyRendered && bufferSource instanceof MultiBufferSource.BufferSource bs) {
+
+    if (vc != null && bufferSource instanceof MultiBufferSource.BufferSource bs) {
       bs.endBatch(RenderType.cutoutMipped());
     }
   }
+
+  private static VertexConsumer renderChunkPlants(
+    MultiBufferSource bufferSource,
+    VertexConsumer vc,
+    Matrix4f mat,
+    ClientLevel level,
+    PlantMesh[] plants,
+    int cx, int cz,
+    double camX, double camY, double camZ,
+    boolean checkCone, float fwdX, float fwdZ,
+    boolean canSeeSky, float simTicks,
+    boolean hasWake, float wakeMult,
+    float pX, float pFeetY, float pZ,
+    float pVx, float pVz, float pSpeed
+  ) {
+    int subMask = 0;
+    int chunkBaseX = cx << 4;
+    int chunkBaseZ = cz << 4;
+
+    for (PlantMesh plant : plants) {
+      if (!plant.active) continue;
+
+      float relX = (float) (plant.worldX + 0.5 - camX);
+      float relZ = (float) (plant.worldZ + 0.5 - camZ);
+      float hDistSq = relX * relX + relZ * relZ;
+      if (checkCone && hDistSq > 16.0f) {
+        float dot = relX * fwdX + relZ * fwdZ;
+        if (dot < 0.0f && (dot * dot) > (0.18f * hDistSq)) continue;
+      }
+
+      if (vc == null) {
+        vc = bufferSource.getBuffer(RenderType.cutoutMipped());
+      }
+
+      int subIdx = (((plant.worldZ & 15) >> 2) << 2) | ((plant.worldX & 15) >> 2);
+      if ((subMask & (1 << subIdx)) == 0) {
+        subMask |= (1 << subIdx);
+        AmbianceFluidField.sampleVelocity(
+          level,
+          chunkBaseX + ((subIdx & 3) << 2) + 2.0f,
+          plant.baseY + 0.5f,
+          chunkBaseZ + ((subIdx >> 2) << 2) + 2.0f,
+          simTicks,
+          canSeeSky, false,
+          FLUID_SAMPLE
+        );
+        CHUNK_WIND_X[subIdx] = FLUID_SAMPLE.x;
+        CHUNK_WIND_Z[subIdx] = FLUID_SAMPLE.z;
+      }
+
+      float baseWindX = CHUNK_WIND_X[subIdx];
+      float baseWindZ = CHUNK_WIND_Z[subIdx];
+      float gust = 0.72f + 0.28f * Mth.sin(simTicks * 0.14f + plant.phaseOffset);
+      float windX;
+      float windZ;
+      if (plant.isKelp) {
+        windX = Mth.sin(simTicks * 0.065f + plant.phaseOffset) * 0.14f + baseWindX * 0.45f;
+        windZ = Mth.cos(simTicks * 0.055f + plant.phaseOffset * 1.3f) * 0.14f + baseWindZ * 0.45f;
+      } else {
+        windX = Mth.clamp(baseWindX * 1.35f * gust, -0.14f, 0.14f);
+        windZ = Mth.clamp(baseWindZ * 1.35f * gust, -0.14f, 0.14f);
+      }
+
+      float pushX = 0.0f;
+      float pushZ = 0.0f;
+      if (hasWake) {
+        float pdx = (plant.worldX + 0.5f) - pX;
+        float pdz = (plant.worldZ + 0.5f) - pZ;
+        float brushR = plant.isKelp ? 3.8f : 3.2f;
+        float brushDistSq = pdx * pdx + pdz * pdz;
+        if (brushDistSq < brushR * brushR) {
+          float plantTopY = plant.baseY + plant.totalHeight;
+          float playerTopY = pFeetY + 1.85f;
+          if (playerTopY >= plant.baseY - 0.2f && pFeetY <= plantTopY + 0.35f) {
+            float hDist = Mth.sqrt(Math.max(1.0e-4f, brushDistSq));
+            float prox = 1.0f - (hDist / brushR);
+            float bendStrength = prox * prox * (plant.isKelp ? 0.52f : 0.44f) * wakeMult * (0.75f + Math.min(0.85f, pSpeed * 2.2f));
+            float invD = 1.0f / hDist;
+            pushX = (pdx * invD) * bendStrength + pVx * (0.55f * prox);
+            pushZ = (pdz * invD) * bendStrength + pVz * (0.55f * prox);
+          }
+        }
+      }
+
+      emitBentPlantQuads(vc, mat, plant, camX, camY, camZ, windX, windZ, pushX, pushZ, simTicks);
+    }
+    return vc;
+  }
+
+
+
   private static void emitBentPlantQuads(
     VertexConsumer vc,
     Matrix4f mat,
@@ -295,50 +348,52 @@ public final class PlantSwayHook {
     float[] uvs = plant.uvs;
     int[] cols = plant.colors;
     int[] lights = plant.lights;
+    float[] bendFactors = plant.bendFactors;
 
-    float invHeight = 1.0f / Math.max(1.0f, plant.totalHeight);
     float totalBendX = windX + pushX;
     float totalBendZ = windZ + pushZ;
+    int segCount = bendFactors.length - 1;
 
-    int quadCount = cols.length;
-    for (int q = 0; q < quadCount; q++) {
-      int pBase = q * 12;
-      int uvBase = q * 8;
+    float prevDx = 0.0f;
+    float prevDy = 0.0f;
+    float prevDz = 0.0f;
 
-      int argb = cols[q];
-      int r = (argb >> 16) & 0xFF;
-      int g = (argb >> 8) & 0xFF;
-      int b = argb & 0xFF;
-      int light = lights[q];
+    for (int s = 0; s < segCount; s++) {
+      float topLy = s + 1.0f;
+      float topFactor = bendFactors[s + 1];
+      float topDx = totalBendX * topFactor;
+      float topDz = totalBendZ * topFactor;
 
-      for (int v = 0; v < 4; v++) {
-        int vIdx = pBase + v * 3;
-        float lx = pos[vIdx];
-        float ly = pos[vIdx + 1];
-        float lz = pos[vIdx + 2];
-
-        float hFrac = Mth.clamp(ly * invHeight, 0.0f, 1.0f);
-        float bendFactor = hFrac * Mth.sqrt(hFrac);
-
-        float dx = totalBendX * bendFactor;
-        float dz = totalBendZ * bendFactor;
-
-        if (plant.isKelp && hFrac > 0.05f) {
-          float wavePhase = ly * 0.85f - simTicks * 0.09f + plant.phaseOffset;
-          dx += Mth.sin(wavePhase) * 0.11f * hFrac;
-          dz += Mth.cos(wavePhase * 0.85f) * 0.11f * hFrac;
-        }
-
-        float bendMagSq = dx * dx + dz * dz;
-        float dy = -Math.min(0.28f * ly, bendMagSq * 0.35f);
-
-        vc.addVertex(mat, baseRelX + lx + dx, baseRelY + ly + dy, baseRelZ + lz + dz)
-          .setColor(r, g, b, 255)
-          .setUv(uvs[uvBase + v * 2], uvs[uvBase + v * 2 + 1])
-          .setOverlay(OverlayTexture.NO_OVERLAY)
-          .setLight(light)
-          .setNormal(0.0f, 1.0f, 0.0f);
+      if (plant.isKelp) {
+        float hFrac = topLy / plant.totalHeight;
+        float wavePhase = topLy * 0.85f - simTicks * 0.09f + plant.phaseOffset;
+        topDx += Mth.sin(wavePhase) * 0.11f * hFrac;
+        topDz += Mth.cos(wavePhase * 0.85f) * 0.11f * hFrac;
       }
+
+      float topBendSq = topDx * topDx + topDz * topDz;
+      float topDy = -Math.min(0.28f * topLy, topBendSq * 0.35f);
+
+      int qStart = s * 4;
+      int qEnd = qStart + 4;
+      for (int q = qStart; q < qEnd; q++) {
+        int pBase = q * 12;
+        int uvBase = q * 8;
+        int argb = cols[q];
+        int r = (argb >> 16) & 0xFF;
+        int g = (argb >> 8) & 0xFF;
+        int b = argb & 0xFF;
+        int light = lights[q];
+
+        vc.addVertex(mat, baseRelX + pos[pBase] + topDx,     baseRelY + pos[pBase + 1] + topDy,  baseRelZ + pos[pBase + 2] + topDz).setColor(r, g, b, 255).setUv(uvs[uvBase],     uvs[uvBase + 1]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
+        vc.addVertex(mat, baseRelX + pos[pBase + 3] + prevDx, baseRelY + pos[pBase + 4] + prevDy, baseRelZ + pos[pBase + 5] + prevDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 2], uvs[uvBase + 3]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
+        vc.addVertex(mat, baseRelX + pos[pBase + 6] + prevDx, baseRelY + pos[pBase + 7] + prevDy, baseRelZ + pos[pBase + 8] + prevDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 4], uvs[uvBase + 5]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
+        vc.addVertex(mat, baseRelX + pos[pBase + 9] + topDx,  baseRelY + pos[pBase + 10] + topDy, baseRelZ + pos[pBase + 11] + topDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 6], uvs[uvBase + 7]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
+      }
+
+      prevDx = topDx;
+      prevDy = topDy;
+      prevDz = topDz;
     }
   }
 
@@ -352,10 +407,9 @@ public final class PlantSwayHook {
     int activeCount = 0;
 
     float swayRadiusSq = swayRadius * swayRadius;
-    float keepRadius = swayRadius + 2.5f;
+    float keepRadius = swayRadius + 3.5f;
     float keepRadiusSq = keepRadius * keepRadius;
 
-    // Scan outward ring-by-ring from the player's current chunk (ring 0 first) so nearby plants never get starved
     for (int ring = 0; ring <= chunkRadius; ring++) {
       for (int dz = -ring; dz <= ring; dz++) {
         int cz = centerChunkZ + dz;
@@ -384,9 +438,10 @@ public final class PlantSwayHook {
               activeCount++;
               long[] blocks = plant.packedBlocks;
               for (int i = 0; i < blocks.length; i++) {
-                long packed = blocks[i];
-                nextSuppressed.add(packed);
-                nextSections.add(SectionPos.blockToSection(packed));
+                nextSuppressed.add(blocks[i]);
+              }
+              for (long sec : plant.uniqueSections) {
+                nextSections.add(sec);
               }
             }
           }
@@ -397,16 +452,11 @@ public final class PlantSwayHook {
     LongSet prevSuppressed = suppressedPlantBlocks;
     if (!nextSuppressed.equals(prevSuppressed)) {
       suppressedPlantBlocks = nextSuppressed;
-
       for (long sec : nextSections) {
-        if (!dirtySections.contains(sec)) {
-          SodiumSectionRebuildHelper.markSectionDirtyImmediate(SectionPos.x(sec), SectionPos.y(sec), SectionPos.z(sec));
-        }
+        if (!dirtySections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
       }
       for (long sec : dirtySections) {
-        if (!nextSections.contains(sec)) {
-          SodiumSectionRebuildHelper.markSectionDirtyImmediate(SectionPos.x(sec), SectionPos.y(sec), SectionPos.z(sec));
-        }
+        if (!nextSections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
       }
       dirtySections = nextSections;
     }
@@ -610,6 +660,8 @@ public final class PlantSwayHook {
     final float phaseOffset;
     final boolean isKelp;
     final long[] packedBlocks;
+    final long[] uniqueSections;
+    final float[] bendFactors;
     final float[] positions;
     final float[] uvs;
     final int[] colors;
@@ -629,6 +681,21 @@ public final class PlantSwayHook {
       this.phaseOffset = phaseOffset;
       this.isKelp = isKelp;
       this.packedBlocks = packedBlocks;
+
+      LongOpenHashSet secSet = new LongOpenHashSet(2);
+      for (int i = 0; i < packedBlocks.length; i++) {
+        secSet.add(SectionPos.blockToSection(packedBlocks[i]));
+      }
+      this.uniqueSections = secSet.toLongArray();
+
+      int segCount = packedBlocks.length;
+      this.bendFactors = new float[segCount + 1];
+      float invH = 1.0f / Math.max(1.0f, totalHeight);
+      for (int s = 0; s <= segCount; s++) {
+        float hFrac = Mth.clamp(s * invH, 0.0f, 1.0f);
+        this.bendFactors[s] = hFrac * Mth.sqrt(hFrac);
+      }
+
       this.positions = positions;
       this.uvs = uvs;
       this.colors = colors;

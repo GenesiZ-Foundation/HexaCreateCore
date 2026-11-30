@@ -345,10 +345,10 @@ public class RawGeometry {
 
   public static void vertex(VertexConsumer c, Matrix4f m, float x, float y, float z, int argb) {
     c.addVertex(m, x, y, z).setColor(
-      net.minecraft.util.FastColor.ARGB32.red(argb),
-      net.minecraft.util.FastColor.ARGB32.green(argb),
-      net.minecraft.util.FastColor.ARGB32.blue(argb),
-      net.minecraft.util.FastColor.ARGB32.alpha(argb)
+      (argb >> 16) & 0xFF,
+      (argb >> 8) & 0xFF,
+      argb & 0xFF,
+      (argb >>> 24) & 0xFF
     );
   }
 

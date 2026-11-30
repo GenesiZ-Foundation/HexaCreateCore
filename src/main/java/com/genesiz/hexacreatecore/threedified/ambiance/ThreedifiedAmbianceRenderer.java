@@ -10,6 +10,7 @@ import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.EndAuroraVolumet
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GodrayVolumetricHook;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.OverworldGroundVolumetricHook;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.UnderwaterCausticVolumetricHook;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.Minecraft;
@@ -67,9 +68,10 @@ public final class ThreedifiedAmbianceRenderer {
       OverworldGroundVolumetricHook.render(poseStack, bufferSource, mc.level, camera, timeSeconds);
       GrassWindSurfaceHook.render(poseStack, bufferSource, mc.level, camera, timeSeconds);
       WaterTideSurfaceHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
-      GodrayVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
+      UnderwaterCausticVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
       LeafPatchSwayHook.render(poseStack, bufferSource, mc.level, camera, simTicks);
       PlantSwayHook.render(poseStack, bufferSource, mc.level, camera, simTicks);
+      GodrayVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
     }
 
     FootprintTrackerHook.render(poseStack, bufferSource, mc.level, camera, partialTick);
@@ -97,6 +99,7 @@ public final class ThreedifiedAmbianceRenderer {
     GroundCellCache.clear();
     GrassWindSurfaceHook.clear();
     WaterTideSurfaceHook.clear();
+    UnderwaterCausticVolumetricHook.clear();
     GodrayVolumetricHook.clear();
     LeafPatchSwayHook.clear();
     PlantSwayHook.clear();

@@ -1167,18 +1167,21 @@ public final class UnifiedVolumetricEngine {
     }
     if (cameraFade <= 0.01f) return;
 
+    float lod1Dist = Math.min(32.0f, maxCamDist * 0.55f);
+    float lod2Dist = Math.min(64.0f, maxCamDist * 0.78f);
+    float lod3Dist = Math.min(108.0f, maxCamDist * 0.90f);
     int step;
     int layers;
     boolean drawLedges;
-    if (distSq < 40.0f * 40.0f) {
+    if (distSq < lod1Dist * lod1Dist) {
       step = 1;
       layers = 3;
       drawLedges = true;
-    } else if (distSq < 96.0f * 96.0f) {
+    } else if (distSq < lod2Dist * lod2Dist) {
       step = 2;
       layers = 2;
       drawLedges = true;
-    } else if (distSq < 185.0f * 185.0f) {
+    } else if (distSq < lod3Dist * lod3Dist) {
       step = 4;
       layers = 1;
       drawLedges = false;
@@ -1196,9 +1199,30 @@ public final class UnifiedVolumetricEngine {
       RenderSystem.depthMask(false);
     }
 
-    Matrix4f m = ps.last().pose();
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.AMBIANCE_VOLUMETRIC);
+    emitCachedGroundCells(
+      bufferSource.getBuffer(RawGeometry.AMBIANCE_VOLUMETRIC),
+      ps.last().pose(),
+      camX, camY, camZ,
+      cell, step, layers, drawLedges, cameraFade, timeSeconds
+    );
 
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+  }
+
+  private static void emitCachedGroundCells(
+    VertexConsumer vc,
+    Matrix4f m,
+    double camX, double camY, double camZ,
+    com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache.CachedCell cell,
+    int step, int layers, boolean drawLedges,
+    float cameraFade, float timeSeconds
+  ) {
     float radius = cell.radius;
     float invRadius = 1.0f / Math.max(0.5f, radius);
     int blockRadius = Math.min(
@@ -1213,8 +1237,10 @@ public final class UnifiedVolumetricEngine {
     float[] shapeMaskArr = cell.shapeMask;
     var dict = cell.dictionary;
     float volumeHeight = cell.height;
-
-    float cellWind = perlin3D(cell.worldX * 0.13f + timeSeconds * 1.15f, timeSeconds * 0.16f, cell.worldZ * 0.13f - timeSeconds * 0.45f);
+    float timeX = timeSeconds * 1.15f;
+    float timeY = timeSeconds * 0.16f;
+    float timeZ = timeSeconds * 0.45f;
+    float cellWind = perlin3D(cell.worldX * 0.13f + timeX, timeY, cell.worldZ * 0.13f - timeZ);
 
     boolean hasWake = com.genesiz.hexacreatecore.threedified.ambiance.AmbiancePlayerWake.valid;
     float wakeX = (float) com.genesiz.hexacreatecore.threedified.ambiance.AmbiancePlayerWake.posX;
@@ -1222,106 +1248,156 @@ public final class UnifiedVolumetricEngine {
     float wakeZ = (float) com.genesiz.hexacreatecore.threedified.ambiance.AmbiancePlayerWake.posZ;
     float wakeSpeed = com.genesiz.hexacreatecore.threedified.ambiance.AmbiancePlayerWake.horizSpeed;
 
-    for (int dz = -snappedRadius; dz <= snappedRadius; dz += step) {
-      int wz = cell.worldZ + dz;
-      float nz = (dz + step * 0.5f - 0.5f) * invRadius;
-      int row = (dz + maxR) * span;
+    int prevMacroKey = Integer.MIN_VALUE;
+    float cachedWind = cellWind;
 
-      for (int dx = -snappedRadius; dx <= snappedRadius; dx += step) {
-        int gridIdx = row + (dx + maxR);
-        float radialEnvelope = shapeMaskArr[gridIdx];
-        if (radialEnvelope <= 0.02f) continue;
+    for (int layer = 0; layer < layers; layer++) {
+      float shellT = (float) (layer + 1) / (float) layers;
+      float heightScale = 1.0f - shellT * 0.86f;
+      boolean emitLedgesThisLayer = drawLedges && (layer == layers - 1);
 
-        short groundBlockY = groundYArr[gridIdx];
-        if (groundBlockY == Short.MIN_VALUE) continue;
-
-        float nx = (dx + step * 0.5f - 0.5f) * invRadius;
-        int wx = cell.worldX + dx;
-        float groundRelY = (float) ((groundBlockY + 1) - camY);
-        float x0 = (float) (wx - camX);
+      for (int dz = -snappedRadius; dz <= snappedRadius; dz += step) {
+        int wz = cell.worldZ + dz;
+        float nz = (dz + step * 0.5f - 0.5f) * invRadius;
+        int row = (dz + maxR) * span;
+        int macroZ = (wz >> 1) << 16;
         float z0 = (float) (wz - camZ);
-        float x1 = x0 + step;
         float z1 = z0 + step;
 
-        float windWave = (step <= 2)
-          ? perlin3D(wx * 0.13f + timeSeconds * 1.15f, timeSeconds * 0.16f, wz * 0.13f - timeSeconds * 0.45f)
-          : cellWind;
-        float swell = 0.35f + 0.65f * windWave;
+        boolean hasRun = false;
+        float runX0 = 0.0f;
+        float runX1 = 0.0f;
+        float runYTop = 0.0f;
+        int runCol = 0;
+        short runGroundY = Short.MIN_VALUE;
 
-        float wakeAlphaMult = 1.0f;
-        float wakeRimLift = 0.0f;
-        if (hasWake && step <= 2) {
-          float pdx = (wx + 0.5f) - wakeX;
-          float pdz = (wz + 0.5f) - wakeZ;
-          float pdy = Math.abs((groundBlockY + 1.0f) - wakeY);
-          if (pdy < 2.8f) {
-            float wakeR = 2.1f + Math.min(2.6f, wakeSpeed * 7.5f);
-            float pDistSq = pdx * pdx + pdz * pdz;
-            if (pDistSq < wakeR * wakeR) {
-              float normD = Mth.sqrt(pDistSq) / wakeR;
-              wakeAlphaMult = Mth.clamp(normD * normD * 1.25f, 0.12f, 1.0f);
-              float rimBell = Mth.sin(normD * Mth.PI);
-              float speedFactor = 0.25f + Math.min(1.35f, wakeSpeed * 4.5f);
-              wakeRimLift = rimBell * rimBell * 0.42f * speedFactor;
+        for (int dx = -snappedRadius; dx <= snappedRadius; dx += step) {
+          int gridIdx = row + (dx + maxR);
+          float radialEnvelope = shapeMaskArr[gridIdx];
+          short groundBlockY = (radialEnvelope > 0.02f) ? groundYArr[gridIdx] : Short.MIN_VALUE;
+
+          if (groundBlockY == Short.MIN_VALUE) {
+            if (hasRun) {
+              RawGeometry.vertex(vc, m, runX1, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z0, runCol);
+              RawGeometry.vertex(vc, m, runX1, runYTop, z0, runCol);
+              hasRun = false;
+            }
+            continue;
+          }
+
+          float nx = (dx + step * 0.5f - 0.5f) * invRadius;
+          int wx = cell.worldX + dx;
+          float groundRelY = (float) ((groundBlockY + 1) - camY);
+          float x0 = (float) (wx - camX);
+          float x1 = x0 + step;
+
+          float windWave;
+          if (step <= 2) {
+            int macroKey = macroZ | ((wx >> 1) & 0xFFFF);
+            if (macroKey != prevMacroKey) {
+              prevMacroKey = macroKey;
+              cachedWind = perlin3D((wx & ~1) * 0.13f + timeX, timeY, (wz & ~1) * 0.13f - timeZ);
+            }
+            windWave = cachedWind;
+          } else {
+            windWave = cellWind;
+          }
+          float swell = 0.35f + 0.65f * windWave;
+
+          float wakeAlphaMult = 1.0f;
+          float wakeRimLift = 0.0f;
+          if (hasWake && step <= 2) {
+            float pdx = (wx + 0.5f) - wakeX;
+            float pdz = (wz + 0.5f) - wakeZ;
+            float pdy = Math.abs((groundBlockY + 1.0f) - wakeY);
+            if (pdy < 2.8f) {
+              float wakeR = 2.1f + Math.min(2.6f, wakeSpeed * 7.5f);
+              float pDistSq = pdx * pdx + pdz * pdz;
+              if (pDistSq < wakeR * wakeR) {
+                float normD = Mth.sqrt(pDistSq) / wakeR;
+                wakeAlphaMult = Mth.clamp(normD * normD * 1.25f, 0.12f, 1.0f);
+                float rimBell = Mth.sin(normD * Mth.PI);
+                float speedFactor = 0.25f + Math.min(1.35f, wakeSpeed * 4.5f);
+                wakeRimLift = rimBell * rimBell * 0.42f * speedFactor;
+              }
             }
           }
-        }
 
-        for (int layer = 0; layer < layers; layer++) {
-          float shellT = (float) (layer + 1) / (float) layers;
-          int sampled = dict.sampleShellArgb(nx, nz, shellT, shellT, timeSeconds);
-          int baseAlpha = (sampled >>> 24) & 0xFF;
-          int alpha = Math.round(baseAlpha * swell * radialEnvelope * cameraFade * wakeAlphaMult);
-          if (alpha <= 2) continue;
+          int baseSampled = dict.sampleShellArgb(nx, nz, 0.0f, 0.0f, timeSeconds);
+          int baseRgb = baseSampled & 0x00FFFFFF;
+          int alpha = Math.round(((baseSampled >>> 24) & 0xFF) * swell * radialEnvelope * cameraFade * wakeAlphaMult * heightScale);
+          if (alpha <= 2) {
+            if (hasRun) {
+              RawGeometry.vertex(vc, m, runX1, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z0, runCol);
+              RawGeometry.vertex(vc, m, runX1, runYTop, z0, runCol);
+              hasRun = false;
+            }
+            continue;
+          }
 
-          int col = (sampled & 0x00FFFFFF) | (alpha << 24);
+          int col = baseRgb | (alpha << 24);
           float yTop = groundRelY + (volumeHeight * shellT) + (wakeRimLift * shellT) + 0.015f;
 
-          RawGeometry.vertex(vc, m, x1, yTop, z1, col);
-          RawGeometry.vertex(vc, m, x0, yTop, z1, col);
-          RawGeometry.vertex(vc, m, x0, yTop, z0, col);
-          RawGeometry.vertex(vc, m, x1, yTop, z0, col);
+          if (hasRun && groundBlockY == runGroundY && Math.abs(yTop - runYTop) < 0.002f && col == runCol) {
+            runX1 = x1;
+          } else {
+            if (hasRun) {
+              RawGeometry.vertex(vc, m, runX1, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z1, runCol);
+              RawGeometry.vertex(vc, m, runX0, runYTop, z0, runCol);
+              RawGeometry.vertex(vc, m, runX1, runYTop, z0, runCol);
+            }
+            hasRun = true;
+            runX0 = x0;
+            runX1 = x1;
+            runYTop = yTop;
+            runCol = col;
+            runGroundY = groundBlockY;
+          }
 
-          if (drawLedges && layer == layers - 1) {
+          if (emitLedgesThisLayer) {
             byte mask = ledgesArr[gridIdx];
             if (mask != 0) {
-              int zeroAlphaCol = sampled & 0x00FFFFFF;
               if ((mask & com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache.LEDGE_POS_Z) != 0) {
                 RawGeometry.vertex(vc, m, x1, yTop, z1, col);
                 RawGeometry.vertex(vc, m, x0, yTop, z1, col);
-                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z1, zeroAlphaCol);
-                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z1, zeroAlphaCol);
+                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z1, baseRgb);
+                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z1, baseRgb);
               }
               if ((mask & com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache.LEDGE_NEG_Z) != 0) {
                 RawGeometry.vertex(vc, m, x0, yTop, z0, col);
                 RawGeometry.vertex(vc, m, x1, yTop, z0, col);
-                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z0, zeroAlphaCol);
-                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z0, zeroAlphaCol);
+                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z0, baseRgb);
+                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z0, baseRgb);
               }
               if ((mask & com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache.LEDGE_POS_X) != 0) {
                 RawGeometry.vertex(vc, m, x1, yTop, z0, col);
                 RawGeometry.vertex(vc, m, x1, yTop, z1, col);
-                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z1, zeroAlphaCol);
-                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z0, zeroAlphaCol);
+                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z1, baseRgb);
+                RawGeometry.vertex(vc, m, x1, groundRelY + 0.01f, z0, baseRgb);
               }
               if ((mask & com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache.LEDGE_NEG_X) != 0) {
                 RawGeometry.vertex(vc, m, x0, yTop, z1, col);
                 RawGeometry.vertex(vc, m, x0, yTop, z0, col);
-                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z0, zeroAlphaCol);
-                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z1, zeroAlphaCol);
+                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z0, baseRgb);
+                RawGeometry.vertex(vc, m, x0, groundRelY + 0.01f, z1, baseRgb);
               }
             }
           }
         }
-      }
-    }
 
-    if (autoFlush) {
-      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-        bs.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
+        if (hasRun) {
+          RawGeometry.vertex(vc, m, runX1, runYTop, z1, runCol);
+          RawGeometry.vertex(vc, m, runX0, runYTop, z1, runCol);
+          RawGeometry.vertex(vc, m, runX0, runYTop, z0, runCol);
+          RawGeometry.vertex(vc, m, runX1, runYTop, z0, runCol);
+        }
       }
-      RenderSystem.depthMask(true);
-      RenderSystem.enableCull();
     }
   }
+
 }

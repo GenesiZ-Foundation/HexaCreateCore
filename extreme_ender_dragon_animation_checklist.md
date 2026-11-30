@@ -30,9 +30,7 @@
 ## Still Needed
 
 ### Phase 2 — Grounded Melee & Knockback
-- `wing_flap_forward` (~1.10s, gust at 0.45s) — Quick forward wing buffet pushing close players back
-- `wing_flap_left` (~1.10s, gust at 0.45s) — Quick left wing sweep knocking flanking players away
-- `wing_flap_right` (~1.10s, gust at 0.45s) — Quick right wing sweep knocking flanking players away
+- `wing_breath_left` (~2.50s, gust at 3.00s) — Left breath on the ground spawing rows of geysers in a half circle
 - `bite_quick` (~0.95s, snap at 0.40s) — Fast close-range jaw snap straight ahead (head IK aims at player)
 - `bite_lunge` (~1.40s, snap at 0.65s) — Telegraphed neck coil followed by heavier forward lunging bite
 - `back_leg_left` (~1.15s, kick at 0.50s) — Safi'jiiva-style backward left hind-leg kick/swipe
@@ -56,3 +54,7 @@
 - **Phase 3 Nova Transition:** Ascent (80 blocks above arena), 5s cone breath -> 10s growing laser (3 to 15 blocks wide) -> 2s shrink to 1-block star -> supernova / blackhole collapse
 - **Phase 3 Flight Attacks:** Precision lasers (3x), high-speed player dash, island-edge bite, end-portal meteors, spectral dash from blackhole, multidirectional laser (20+ beams), island laser swipe, ledge wing push
 - **Phase 3 Thresholds & Desperation:** 20% HP and 7% HP island-fire nova animations, plus 1% HP desperation sequence (upward fireballs, dual 360° laser sweeps, blackhole collapse with star lasers, and final breath/laser)
+
+### Phase 2 To be Wired
+- `wing_flap_forward` 2.75s — Quick forward wing buffet pushing close players back
+- `wing_crash_right` 2.75s — Right wing drag on the ground which will trigger effects on the right

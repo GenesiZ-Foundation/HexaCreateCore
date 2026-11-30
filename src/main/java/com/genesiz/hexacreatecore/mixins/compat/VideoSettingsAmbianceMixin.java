@@ -27,13 +27,24 @@ public abstract class VideoSettingsAmbianceMixin extends OptionsSubScreen {
       );
       this.list.addSmall(
         AmbianceClientSettings.createLeafSwayOption(),
+        AmbianceClientSettings.createLeafClusterOption()
+      );
+      this.list.addSmall(
+        AmbianceClientSettings.createLeafCanopyDepthOption(),
         AmbianceClientSettings.createPlantSwayOption()
       );
       this.list.addSmall(
         AmbianceClientSettings.createMaxPlantsOption(),
         AmbianceClientSettings.createPlayerWakeOption()
       );
-      this.list.addBig(AmbianceClientSettings.createTideRadiusOption());
+      this.list.addSmall(
+        AmbianceClientSettings.createTideRadiusOption(),
+        AmbianceClientSettings.createGrassWindOption()
+      );
+      this.list.addSmall(
+        AmbianceClientSettings.createFootprintOption(),
+        AmbianceClientSettings.createMaxParticlesOption()
+      );
     }
   }
 }

@@ -122,6 +122,46 @@ public abstract class SodiumOptionsAmbianceMixin {
         AmbianceClientSettings::setTideRadiusMeters,
         AmbianceClientSettings::formatRadiusLabel
       ));
+      options.add(buildSodiumSlider(
+        cl, optionImplClass, storageClass, controlClass, sliderControlClass, formatterClass, impactClass,
+        dummyStorage, impactLow,
+        "Grass Wind Distance",
+        "Radius around the player where grass blocks render rolling wind waves (0 disables grass wind).",
+        0, 96, 4,
+        AmbianceClientSettings::getGrassWindRadiusMeters,
+        AmbianceClientSettings::setGrassWindRadiusMeters,
+        AmbianceClientSettings::formatRadiusLabel
+      ));
+      options.add(buildSodiumSlider(
+        cl, optionImplClass, storageClass, controlClass, sliderControlClass, formatterClass, impactClass,
+        dummyStorage, impactLow,
+        "Footprint Distance",
+        "Render distance for dynamic player footprints on natural ground (0 disables footprints).",
+        0, 96, 4,
+        AmbianceClientSettings::getFootprintRadiusMeters,
+        AmbianceClientSettings::setFootprintRadiusMeters,
+        AmbianceClientSettings::formatRadiusLabel
+      ));
+      options.add(buildSodiumSlider(
+        cl, optionImplClass, storageClass, controlClass, sliderControlClass, formatterClass, impactClass,
+        dummyStorage, impactMedium,
+        "Ambient Particles",
+        "Maximum simultaneous 3D motes, tumbling leaves, snow, and meteors (0 disables particles).",
+        0, 840, 60,
+        AmbianceClientSettings::getMaxAmbianceParticles,
+        AmbianceClientSettings::setMaxAmbianceParticles,
+        AmbianceClientSettings::formatParticlesLabel
+      ));
+      options.add(buildSodiumSlider(
+        cl, optionImplClass, storageClass, controlClass, sliderControlClass, formatterClass, impactClass,
+        dummyStorage, impactLow,
+        "Max Leaf Cluster",
+        "Splits large tree canopies into independent swaying branch clusters for smoother motion and higher FPS.",
+        16, 256, 16,
+        AmbianceClientSettings::getMaxLeafClusterBlocks,
+        AmbianceClientSettings::setMaxLeafClusterBlocks,
+        AmbianceClientSettings::formatClusterLabel
+      ));
 
 
       Object groupBuilder = optionGroupClass.getMethod("createBuilder").invoke(null);

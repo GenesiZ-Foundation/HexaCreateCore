@@ -29,7 +29,7 @@ public final class DragonAnimState {
     CLAW_RIGHT(3, 30),
     DOUBLE_CLAW(4, 65),
     SHIELD_STOMP_CLUSTER(5, 75),
-    WING_FLAP_FORWARD(6, 20),
+    WING_FLAP_FORWARD(6, 55),
     WING_FLAP_LEFT(7, 20),
     WING_FLAP_RIGHT(8, 20),
     BITE_QUICK(9, 20),
@@ -60,7 +60,8 @@ public final class DragonAnimState {
     TURN_LEFT_90(34, 30),
     TURN_RIGHT_90(35, 30),
     SHIELD_STOMP_SPREAD(36, 75),
-    CUSTOM_CLIP(37, 40);
+    CUSTOM_CLIP(37, 40),
+    WING_CRASH_RIGHT(38, 55);
 
     public final int id;
     public final int defaultDurationTicks;

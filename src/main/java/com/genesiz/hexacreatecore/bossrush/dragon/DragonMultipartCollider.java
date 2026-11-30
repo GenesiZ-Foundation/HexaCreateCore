@@ -394,6 +394,17 @@ public final class DragonMultipartCollider {
         }
       }
 
+      if (action == DragonAnimState.DragonAction.WING_CRASH_RIGHT && actionTick >= 17 && 39 >= actionTick) {
+        float t = Mth.clamp((actionTick - 17.0f) / 22.0f, 0.0f, 1.0f);
+        double xWing = Mth.lerp(t, -4.2D, -3.2D);
+        double zWing = Mth.lerp(t,  2.2D, -3.5D);
+        double xTip  = Mth.lerp(t, -7.4D, -5.8D);
+        double zTip  = Mth.lerp(t,  3.8D, -6.2D);
+        wingRWorld    = modelOffsetToWorld(origin, new Vec3(xWing, 0.65D, zWing), bodyYaw);
+        wingTipRWorld = modelOffsetToWorld(origin, new Vec3(xTip,  0.40D, zTip),  bodyYaw);
+      }
+
+
       // Rotate neck & head along the side-bite arc during turn_left_90 / turn_right_90
       float headSweepYaw = bodyYaw;
       double neckYOffset = liftY + 0.44D;

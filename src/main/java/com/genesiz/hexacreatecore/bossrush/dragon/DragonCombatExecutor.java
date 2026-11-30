@@ -1,6 +1,8 @@
 package com.genesiz.hexacreatecore.bossrush.dragon;
 
 import com.genesiz.hexacreatecore.bossrush.dragon.DragonAnimState.DragonAction;
+
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.sounds.SoundEvents;
@@ -121,14 +123,6 @@ public final class DragonCombatExecutor {
           DragonHexShieldManager.launchShields(level, dragon, action == DragonAction.SHIELD_STOMP_SPREAD);
         } else if (tick == 37) {
           DragonHexShieldManager.activateShieldDamage(dragon);
-        }
-      }
-      case WING_FLAP_FORWARD, WING_FLAP_LEFT, WING_FLAP_RIGHT -> {
-        if (tick == 8) {
-          Vec3 pushDir = (action == DragonAction.WING_FLAP_FORWARD) ? forward
-          : (action == DragonAction.WING_FLAP_LEFT) ? right.scale(-1.0D) : right;
-          level.playSound(null, dragon.blockPosition(), SoundEvents.ENDER_DRAGON_FLAP, SoundSource.HOSTILE, 2.5f, 0.85f);
-          applyRadialKnockback(level, dragon.position().add(pushDir.scale(3.0D)), 9.5D, 1.65D, 4.0f);
         }
       }
       case BITE_QUICK, BITE_LUNGE -> {
@@ -412,6 +406,70 @@ public final class DragonCombatExecutor {
           }
         }
       }
+      case WING_FLAP_FORWARD -> {
+        // wing_flap_forward (2.75s = 55t): windup flap at 0.45s (t 9), heavy forward buffet gust at 1.05s (t 21)
+        if (tick == 9) {
+          level.playSound(null, dragon.blockPosition(), SoundEvents.ENDER_DRAGON_FLAP, SoundSource.HOSTILE, 2.2f, 0.95f);
+        } else if (tick == 21) {
+          level.playSound(null, dragon.blockPosition(), SoundEvents.ENDER_DRAGON_FLAP, SoundSource.HOSTILE, 3.0f, 0.72f);
+          level.playSound(null, dragon.blockPosition(), SoundEvents.WARDEN_SONIC_BOOM, SoundSource.HOSTILE, 1.4f, 1.45f);
+          Vec3 gustOrigin = dragon.position().add(forward.scale(3.5D)).add(0.0D, 1.5D, 0.0D);
+          level.sendParticles(ParticleTypes.CLOUD, gustOrigin.x, gustOrigin.y, gustOrigin.z, 36, 2.8D, 1.0D, 2.8D, 0.18D);
+
+          // Strong directional wind push + light chip damage to players in front cone
+          for (Player p : level.players()) {
+            if (!p.isAlive() || p.isCreative() || p.isSpectator()) continue;
+            Vec3 toP = p.position().subtract(dragon.position());
+            double dist = Math.hypot(toP.x, toP.z);
+            if (11.5D >= dist && dist > 0.1D && Math.abs(toP.y) <= 4.5D) {
+              Vec3 dirXZ = new Vec3(toP.x / dist, 0.0D, toP.z / dist);
+              if (dirXZ.dot(forward) >= 0.25D) {
+                p.hurt(level.damageSources().mobAttack(dragon), 6.0f);
+                Vec3 push = forward.scale(2.15D).add(0.0D, 0.52D, 0.0D);
+                p.push(push.x, push.y, push.z);
+                p.hurtMarked = true;
+              }
+            }
+          }
+        }
+      }
+      case WING_CRASH_RIGHT -> {
+        // wing_crash_right (2.75s = 55t): slam at 0.85s (t 17), right-flank ground drag 0.85s..1.95s (t 17..39)
+        if (tick == 17) {
+          Vec3 slamPos = dragon.position().add(right.scale(5.5D)).subtract(forward.scale(1.5D));
+          level.playSound(null, BlockPos.containing(slamPos), SoundEvents.ENDER_DRAGON_FLAP, SoundSource.HOSTILE, 2.8f, 0.75f);
+          level.playSound(null, BlockPos.containing(slamPos), SoundEvents.ANVIL_LAND, SoundSource.HOSTILE, 1.8f, 0.55f);
+          level.sendParticles(ParticleTypes.EXPLOSION, slamPos.x, slamPos.y + 0.4D, slamPos.z, 3, 1.2D, 0.3D, 1.2D, 0.0D);
+        }
+        if (tick >= 17 && 39 >= tick) {
+          float dragT = (tick - 17) / 22.0f;
+          // Sweep right wingtip from rear-right (+115 deg) to front-right (+25 deg)
+          float sweepYaw = dragon.getYRot() + Mth.lerp(dragT, 115.0f, 25.0f);
+          Vec3 sweepDir = Vec3.directionFromRotation(0.0f, sweepYaw).normalize();
+          Vec3 midWingPos = dragon.position().add(sweepDir.scale(4.8D));
+          Vec3 tipWingPos = dragon.position().add(sweepDir.scale(8.2D));
+
+          level.sendParticles(ParticleTypes.DRAGON_BREATH, tipWingPos.x, tipWingPos.y + 0.25D, tipWingPos.z, 8, 0.7D, 0.2D, 0.7D, 0.03D);
+          level.sendParticles(ParticleTypes.WITCH, midWingPos.x, midWingPos.y + 0.25D, midWingPos.z, 5, 0.6D, 0.2D, 0.6D, 0.02D);
+
+          // Spawn lingering Dragon Plasma along the drag path every 7 ticks (3 patches total)
+          if (tick == 20 || tick == 28 || tick == 36) {
+            DragonPlasmaManager.spawnPlasmaPatch(level, tipWingPos);
+          }
+
+          Vec3 knockVec = sweepDir.scale(1.35D).add(forward.scale(0.65D)).add(0.0D, 0.42D, 0.0D);
+          damagePlayersInBox(level, dragon, midWingPos.add(0.0D, 1.0D, 0.0D), 2.4D, 18.0f, knockVec);
+          damagePlayersInBox(level, dragon, tipWingPos.add(0.0D, 1.0D, 0.0D), 2.6D, 18.0f, knockVec);
+        }
+      }
+      case WING_FLAP_LEFT, WING_FLAP_RIGHT -> {
+        if (tick == 8) {
+          Vec3 pushDir = (action == DragonAction.WING_FLAP_LEFT) ? right.scale(-1.0D) : right;
+          level.playSound(null, dragon.blockPosition(), SoundEvents.ENDER_DRAGON_FLAP, SoundSource.HOSTILE, 2.5f, 0.85f);
+          applyRadialKnockback(level, dragon.position().add(pushDir.scale(3.0D)), 9.5D, 1.65D, 4.0f);
+        }
+      }
+
       default -> {}
     }
   }

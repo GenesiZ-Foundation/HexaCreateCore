@@ -11,6 +11,7 @@
   "air_dash": "AIR_DASH",
   "bite_lunge": "BITE_LUNGE",
   "fireball_carpet": "FIREBALL_CARPET",
-  "wing_push": "WING_FLAP_FORWARD"
+  "wing_push": "WING_FLAP_FORWARD",
+  "wing_crash_right": "WING_CRASH_RIGHT"
 }
 

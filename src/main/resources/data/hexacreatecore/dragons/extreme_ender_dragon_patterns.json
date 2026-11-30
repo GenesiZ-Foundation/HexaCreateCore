@@ -83,7 +83,7 @@
 
     "close": [
       {
-        "weight": 60,
+        "weight": 50,
         "parts": {
           "name": "double_wing_hit",
           "position": "forward",
@@ -111,7 +111,27 @@
         }
       },
       {
-        "weight": 40,
+        "weight": 30,
+        "parts": {
+          "name": "wing_push",
+          "position": "forward",
+          "next": {
+            "close": "shield_stomp_cluster",
+            "mid": {
+              "name": "shield_stomp_spread",
+              "position":"forward",
+              "next":{
+                "close": "double_wing_hit",
+                "mid": "shield_stomp_cluster",
+                "far": "pillar_fireball"
+              }
+            },
+            "far": "pillar_fireball"
+          }
+        }
+      },
+      {
+        "weight": 20,
         "parts": {
           "name": "shield_stomp_cluster",
           "position": "forward",
@@ -122,6 +142,8 @@
           }
         }
       },
+
+
       {
         "weight": 100,
         "parts": {
@@ -134,8 +156,9 @@
           }
         }
       },
+
       {
-        "weight": 100,
+        "weight": 30,
         "parts": {
           "name": "turn_right_90",
           "position": "right",
@@ -146,6 +169,28 @@
           }
         }
       },
+
+      {
+        "weight": 70,
+        "parts": {
+          "name": "wing_crash_right",
+          "position": "right",
+          "next": {
+            "close": {
+              "name":"turn_right_90",
+              "position": "right",
+              "next": {
+                "close": "shield_stomp_cluster",
+                "mid": {},
+                "far": {}
+              }
+            },
+            "mid": {},
+            "far": {}
+          }
+        }
+      },
+
       {
         "weight": 100,
         "parts": {
@@ -162,8 +207,6 @@
           "next": {}
         }
       }
-
-
     ],
 
 

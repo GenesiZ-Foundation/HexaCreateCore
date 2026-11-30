@@ -1131,6 +1131,8 @@ public final class DragonProceduralAnimator {
     || action == DragonAction.NOVA_CHARGE
     || action == DragonAction.NOVA_END_CHARGE;
   }
+
+
   private static boolean isFullKeyframeAnim(DragonPoseMode mode, DragonAction action) {
     if (isNovaAnim(action)) return true;
     if (action == DragonAction.LANDING
@@ -1142,7 +1144,9 @@ public final class DragonProceduralAnimator {
     || action == DragonAction.CLAW_RIGHT
     || action == DragonAction.DOUBLE_CLAW
     || action == DragonAction.SHIELD_STOMP_CLUSTER
-    || action == DragonAction.SHIELD_STOMP_SPREAD) {
+    || action == DragonAction.SHIELD_STOMP_SPREAD
+    || action == DragonAction.WING_FLAP_FORWARD
+    || action == DragonAction.WING_CRASH_RIGHT) {
       return true;
     }
     return action == DragonAction.NONE
