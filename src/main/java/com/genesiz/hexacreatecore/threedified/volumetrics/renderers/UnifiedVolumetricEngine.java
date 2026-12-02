@@ -1667,6 +1667,14 @@ public final class UnifiedVolumetricEngine {
     );
   }
 
+  private static float[] galaxyCosA = new float[128];
+  private static float[] galaxySinA = new float[128];
+  private static float[] galaxyAng = new float[128];
+  private static float[] galaxyGx = new float[2048];
+  private static float[] galaxyGy = new float[2048];
+  private static float[] galaxyGz = new float[2048];
+  private static int[] galaxyCol = new int[2048];
+
   public static void renderSpiralGalaxyVolume(
     PoseStack ps,
     MultiBufferSource bufferSource,
@@ -1696,62 +1704,67 @@ public final class UnifiedVolumetricEngine {
     }
 
     VertexConsumer vc = bufferSource.getBuffer(renderType);
-    int segs = Math.max(64, angularSegments);
-    int rings = Math.max(12, radialRings);
-    int shells = Math.max(3, shellCount);
+    int segs = Math.max(32, angularSegments);
+    int rings = Math.max(6, radialRings);
+    int shells = Math.max(2, shellCount);
     int stride = rings + 1;
 
-    float[] cosA = new float[segs + 1];
-    float[] sinA = new float[segs + 1];
-    float[] angArr = new float[segs + 1];
-    for (int ia = 0; ia <= segs; ia++) {
-      float a = (ia * Mth.TWO_PI) / segs;
-      angArr[ia] = a;
-      cosA[ia] = Mth.cos(a);
-      sinA[ia] = Mth.sin(a);
+    if (galaxyCosA.length <= segs) {
+      galaxyCosA = new float[segs + 1];
+      galaxySinA = new float[segs + 1];
+      galaxyAng = new float[segs + 1];
+    }
+    int gridNeeded = (segs + 1) * stride;
+    if (galaxyGx.length < gridNeeded) {
+      galaxyGx = new float[gridNeeded];
+      galaxyGy = new float[gridNeeded];
+      galaxyGz = new float[gridNeeded];
+      galaxyCol = new int[gridNeeded];
     }
 
-    float[] gx = new float[(segs + 1) * stride];
-    float[] gy = new float[(segs + 1) * stride];
-    float[] gz = new float[(segs + 1) * stride];
-    int[] gcol = new int[(segs + 1) * stride];
+    for (int ia = 0; segs >= ia; ia++) {
+      float a = (ia * Mth.TWO_PI) / segs;
+      galaxyAng[ia] = a;
+      galaxyCosA[ia] = Mth.cos(a);
+      galaxySinA[ia] = Mth.sin(a);
+    }
 
     float absVy = Math.abs(viewDir.y);
     float topViewFactor = Mth.clamp((absVy - 0.14f) / 0.38f, 0.0f, 1.0f);
     float sideViewFactor = 1.0f - Mth.clamp((absVy - 0.14f) / 0.48f, 0.0f, 1.0f);
 
     if (topViewFactor > 0.01f) {
-      for (int s = 0; s < shells; s++) {
+      for (int s = 0; shells > s; s++) {
         float shellT = (shells == 1) ? 0.0f : ((float) s / (shells - 1));
         float ySign = (s == 0) ? 0.0f : (((s & 1) == 1) ? 1.0f : -1.0f);
         float yOffset = ySign * diskThickness * (0.35f + 0.65f * shellT);
 
-        for (int ia = 0; ia <= segs; ia++) {
-          float c = cosA[ia], sn = sinA[ia], a = angArr[ia];
+        for (int ia = 0; segs >= ia; ia++) {
+          float c = galaxyCosA[ia], sn = galaxySinA[ia], a = galaxyAng[ia];
           int row = ia * stride;
-          for (int ir = 0; ir <= rings; ir++) {
+          for (int ir = 0; rings >= ir; ir++) {
             float rNorm = (float) ir / rings;
             float fluidWave = Mth.sin(a * 2.0f + rNorm * 7.5f - timeSeconds * 2.2f) * (diskThickness * 0.24f * rNorm)
                             + Mth.cos(a * 3.0f - rNorm * 5.0f + timeSeconds * 1.6f) * (diskThickness * 0.14f * rNorm);
             int idx = row + ir;
-            gx[idx] = c * radiusX * rNorm;
-            gy[idx] = yOffset * (0.45f + 0.55f * (1.0f - rNorm)) + fluidWave;
-            gz[idx] = sn * radiusZ * rNorm;
+            galaxyGx[idx] = c * radiusX * rNorm;
+            galaxyGy[idx] = yOffset * (0.45f + 0.55f * (1.0f - rNorm)) + fluidWave;
+            galaxyGz[idx] = sn * radiusZ * rNorm;
             int sampled = dictionary.sampleShellArgb(rNorm, ySign * shellT, a, shellT, timeSeconds);
-            gcol[idx] = (sampled & 0x00FFFFFF) | (Math.round(((sampled >>> 24) & 0xFF) * topViewFactor) << 24);
+            galaxyCol[idx] = (sampled & 0x00FFFFFF) | (Math.round(((sampled >>> 24) & 0xFF) * topViewFactor) << 24);
           }
         }
 
-        for (int ia = 0; ia < segs; ia++) {
+        for (int ia = 0; segs > ia; ia++) {
           int r0 = ia * stride, r1 = (ia + 1) * stride;
-          for (int ir = 0; ir < rings; ir++) {
+          for (int ir = 0; rings > ir; ir++) {
             int i00 = r0 + ir, i10 = r1 + ir, i11 = i10 + 1, i01 = i00 + 1;
-            int c00 = gcol[i00], c10 = gcol[i10], c11 = gcol[i11], c01 = gcol[i01];
+            int c00 = galaxyCol[i00], c10 = galaxyCol[i10], c11 = galaxyCol[i11], c01 = galaxyCol[i01];
             if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
-            RawGeometry.vertex(vc, m, gx[i00], gy[i00], gz[i00], c00);
-            RawGeometry.vertex(vc, m, gx[i10], gy[i10], gz[i10], c10);
-            RawGeometry.vertex(vc, m, gx[i11], gy[i11], gz[i11], c11);
-            RawGeometry.vertex(vc, m, gx[i01], gy[i01], gz[i01], c01);
+            RawGeometry.vertex(vc, m, galaxyGx[i00], galaxyGy[i00], galaxyGz[i00], c00);
+            RawGeometry.vertex(vc, m, galaxyGx[i10], galaxyGy[i10], galaxyGz[i10], c10);
+            RawGeometry.vertex(vc, m, galaxyGx[i11], galaxyGy[i11], galaxyGz[i11], c11);
+            RawGeometry.vertex(vc, m, galaxyGx[i01], galaxyGy[i01], galaxyGz[i01], c01);
           }
         }
       }
@@ -1766,7 +1779,7 @@ public final class UnifiedVolumetricEngine {
     if (sideViewFactor > 0.02f) {
       float bulgeR = Math.min(radiusX, radiusZ) * 0.44f;
       float bulgeH = diskThickness * 1.55f;
-      for (int b = 1; b <= 3; b++) {
+      for (int b = 1; 3 >= b; b++) {
         float bt = b / 3.0f;
         int ba = Math.round(58.0f * (1.0f - bt * 0.62f) * sideViewFactor);
         emitFeathered3DCube(vc, m, viewDir, 0.0f, 0.0f, 0.0f,
@@ -1774,7 +1787,7 @@ public final class UnifiedVolumetricEngine {
           (ba << 24) | coreRgb);
       }
 
-      for (int d = 1; d <= 3; d++) {
+      for (int d = 1; 3 >= d; d++) {
         float dt = d / 3.0f;
         float sx = radiusX * (0.60f + dt * 0.42f);
         float sz = radiusZ * (0.60f + dt * 0.42f);
@@ -1786,16 +1799,16 @@ public final class UnifiedVolumetricEngine {
       emitFeathered3DCube(vc, m, viewDir, 0.0f, 0.0f, 0.0f, radiusX * 0.92f, diskThickness * 0.16f, radiusZ * 0.92f, (dustA << 24) | dustRgb);
     }
 
-    int autoCount = Math.min(96, Math.max(40, Math.round((radiusX + radiusZ) * 15.0f)));
+    int autoCount = Math.min(72, Math.max(32, Math.round((radiusX + radiusZ) * 12.0f)));
     int starCount = (maxStarGrains >= 0) ? maxStarGrains : autoCount;
-    for (int i = 0; i < starCount; i++) {
+    for (int i = 0; starCount > i; i++) {
       float h1 = hashUnit(i * 73 + 11);
       float h2 = hashUnit(i * 137 + 29);
       float h3 = hashUnit(i * 251 + 53);
       float h4 = hashUnit(i * 389 + 97);
 
-      float rNorm = 0.16f + 0.80f * (float) Math.sqrt(h1);
-      float twist = (float) Math.log(1.0D + rNorm * 8.2D) * 2.90f;
+      float rNorm = 0.16f + 0.80f * Mth.sqrt(h1);
+      float twist = ((rNorm * 14.5f) / (1.0f + rNorm * 1.45f));
       float theta = ((i & 3) * Mth.HALF_PI) - twist + spin + (h2 - 0.5f) * (0.52f + 0.44f * rNorm);
 
       float sx = Mth.cos(theta) * radiusX * rNorm;
@@ -1986,58 +1999,111 @@ public final class UnifiedVolumetricEngine {
     int shellCount, int radialSegs,
     float timeSeconds, VolumetricDictionary dictionary
   ) {
-    int shells = Math.max(2, shellCount);
+    int shells = Math.max(1, shellCount);
+    boolean compactArms = (0.18f > branchLength);
 
-    for (int s = 0; s < shells; s++) {
-      float shellT = (float) s / (shells - 1);
-      if (shellT >= 0.99f) continue;
+    float ax = Math.abs(viewDir.x);
+    float ay = Math.abs(viewDir.y);
+    float az = Math.abs(viewDir.z);
+    float softX = 0.55f + 0.45f * Mth.clamp((ax - 0.15f) * 1.4f, 0.0f, 1.0f);
+    float softY = 0.55f + 0.45f * Mth.clamp((ay - 0.15f) * 1.4f, 0.0f, 1.0f);
+    float softZ = 0.55f + 0.45f * Mth.clamp((az - 0.15f) * 1.4f, 0.0f, 1.0f);
+
+    for (int s = 0; shells > s; s++) {
+      float shellT = (shells == 1) ? 0.0f : ((float) s / (shells - 1));
+      if (shells > 1 && shellT >= 0.99f) continue;
+
+      boolean soften = (shellT > 0.01f);
+      float fX = soften ? softX : 1.0f;
+      float fY = soften ? softY : 1.0f;
+      float fZ = soften ? softZ : 1.0f;
 
       float pad = shellT * baseRadius * 0.28f;
       float len = branchLength * (0.86f + 0.22f * shellT);
       float wCore = baseRadius * 0.52f + pad;
-      float wStep1 = baseRadius * 0.40f + pad * 0.85f;
-      float wStep2 = baseRadius * 0.25f + pad * 0.70f;
-      float wTip = baseRadius * 0.13f + pad * 0.55f;
+      float wMid = baseRadius * 0.32f + pad * 0.78f;
+      float wTip = baseRadius * 0.14f + pad * 0.55f;
 
       int cCore = dictionary.sampleShellArgb(0.0f, 0.0f, 0.0f, shellT, timeSeconds);
-      int cStep1 = dictionary.sampleShellArgb(0.32f, 0.0f, 0.0f, shellT, timeSeconds);
-      int cStep2 = dictionary.sampleShellArgb(0.64f, 0.0f, 0.0f, shellT, timeSeconds);
-      int cTip = dictionary.sampleShellArgb(0.92f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cTip = dictionary.sampleShellArgb(0.85f, 0.0f, 0.0f, shellT, timeSeconds);
+      float dTip = Math.max(wCore + 0.004f, len);
 
-      // 1) Compact Central Voxel Core Cube
-      emitVoxelStarBox(vc, m, viewDir, cx, cy, cz, wCore, wCore, wCore, cCore, shellT > 0.01f);
+      // 1) Central Voxel Core Cube
+      emitVoxelStarBoxFast(vc, m, cx, cy, cz, wCore, wCore, wCore, cCore, fX, fY, fZ);
 
-      // 2) 6 Prominent Stepped Orthogonal Cubic Arms (+X, -X, +Y, -Y, +Z, -Z)
-      float d1Start = wCore;
-      float d1End = Math.max(d1Start + 0.004f, len * 0.44f);
-      float d2End = Math.max(d1End + 0.004f, len * 0.74f);
-      float d3End = Math.max(d2End + 0.004f, len);
+      // 2) 3 Orthogonal Full-Length Tip Beams (replaces 6 outer arm segments)
+      emitVoxelStarBoxFast(vc, m, cx, cy, cz, dTip, wTip, wTip, cTip, fX, fY, fZ);
+      emitVoxelStarBoxFast(vc, m, cx, cy, cz, wTip, dTip, wTip, cTip, fX, fY, fZ);
+      emitVoxelStarBoxFast(vc, m, cx, cy, cz, wTip, wTip, dTip, cTip, fX, fY, fZ);
 
-      for (int b = 0; b < 6; b++) {
-        float dx = STAR_DIR_X[b];
-        float dy = STAR_DIR_Y[b];
-        float dz = STAR_DIR_Z[b];
-
-        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d1Start, d1End, wStep1, cStep1, shellT > 0.01f);
-        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d1End, d2End, wStep2, cStep2, shellT > 0.01f);
-        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d2End, d3End, wTip, cTip, shellT > 0.01f);
+      // 3) 3 Stepped Mid-Collar Beams on larger hero stars (7 boxes total instead of 19)
+      if (!compactArms) {
+        int cMid = dictionary.sampleShellArgb(0.45f, 0.0f, 0.0f, shellT, timeSeconds);
+        float dMid = Math.max(wCore + 0.004f, len * 0.62f);
+        emitVoxelStarBoxFast(vc, m, cx, cy, cz, dMid, wMid, wMid, cMid, fX, fY, fZ);
+        emitVoxelStarBoxFast(vc, m, cx, cy, cz, wMid, dMid, wMid, cMid, fX, fY, fZ);
+        emitVoxelStarBoxFast(vc, m, cx, cy, cz, wMid, wMid, dMid, cMid, fX, fY, fZ);
       }
     }
   }
 
-  private static void emitVoxelArmSegment(
-    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
-    float cx, float cy, float cz,
-    float dx, float dy, float dz,
-    float dStart, float dEnd, float halfCross,
-    int col, boolean softenOuter
+  private static void emitVoxelStarBoxFast(
+    VertexConsumer vc, Matrix4f m,
+    float cx, float cy, float cz, float hx, float hy, float hz,
+    int argb, float fX, float fY, float fZ
   ) {
-    float mid = (dStart + dEnd) * 0.5f;
-    float halfAlong = (dEnd - dStart) * 0.5f;
-    float hx = (dx != 0.0f) ? halfAlong : halfCross;
-    float hy = (dy != 0.0f) ? halfAlong : halfCross;
-    float hz = (dz != 0.0f) ? halfAlong : halfCross;
-    emitVoxelStarBox(vc, m, viewDir, cx + dx * mid, cy + dy * mid, cz + dz * mid, hx, hy, hz, col, softenOuter);
+    int baseA = (argb >>> 24) & 0xFF;
+    if (2 >= baseA) return;
+    int rgb = argb & 0x00FFFFFF;
+
+    int colY = (Math.round(baseA * fY) << 24) | rgb;
+    int colZ = (Math.round(baseA * fZ) << 24) | rgb;
+    int colX = (Math.round(baseA * fX) << 24) | rgb;
+
+    float x0 = cx - hx, x1 = cx + hx;
+    float y0 = cy - hy, y1 = cy + hy;
+    float z0 = cz - hz, z1 = cz + hz;
+
+    float m00 = m.m00(), m01 = m.m01(), m02 = m.m02();
+    float m10 = m.m10(), m11 = m.m11(), m12 = m.m12();
+    float m20 = m.m20(), m21 = m.m21(), m22 = m.m22();
+    float m30 = m.m30(), m31 = m.m31(), m32 = m.m32();
+
+    // Pre-transform the 8 box corners once instead of 24 times
+    float x0m00 = x0 * m00 + m30, x0m01 = x0 * m01 + m31, x0m02 = x0 * m02 + m32;
+    float x1m00 = x1 * m00 + m30, x1m01 = x1 * m01 + m31, x1m02 = x1 * m02 + m32;
+    float y0m10 = y0 * m10, y0m11 = y0 * m11, y0m12 = y0 * m12;
+    float y1m10 = y1 * m10, y1m11 = y1 * m11, y1m12 = y1 * m12;
+    float z0m20 = z0 * m20, z0m21 = z0 * m21, z0m22 = z0 * m22;
+    float z1m20 = z1 * m20, z1m21 = z1 * m21, z1m22 = z1 * m22;
+
+    // 000, 100, 010, 110, 001, 101, 011, 111
+    float vx000 = x0m00 + y0m10 + z0m20, vy000 = x0m01 + y0m11 + z0m21, vz000 = x0m02 + y0m12 + z0m22;
+    float vx100 = x1m00 + y0m10 + z0m20, vy100 = x1m01 + y0m11 + z0m21, vz100 = x1m02 + y0m12 + z0m22;
+    float vx010 = x0m00 + y1m10 + z0m20, vy010 = x0m01 + y1m11 + z0m21, vz010 = x0m02 + y1m12 + z0m22;
+    float vx110 = x1m00 + y1m10 + z0m20, vy110 = x1m01 + y1m11 + z0m21, vz110 = x1m02 + y1m12 + z0m22;
+    float vx001 = x0m00 + y0m10 + z1m20, vy001 = x0m01 + y0m11 + z1m21, vz001 = x0m02 + y0m12 + z1m22;
+    float vx101 = x1m00 + y0m10 + z1m20, vy101 = x1m01 + y0m11 + z1m21, vz101 = x1m02 + y0m12 + z1m22;
+    float vx011 = x0m00 + y1m10 + z1m20, vy011 = x0m01 + y1m11 + z1m21, vz011 = x0m02 + y1m12 + z1m22;
+    float vx111 = x1m00 + y1m10 + z1m20, vy111 = x1m01 + y1m11 + z1m21, vz111 = x1m02 + y1m12 + z1m22;
+
+    // +Y / -Y
+    vc.addVertex(vx010, vy010, vz010).setColor(colY); vc.addVertex(vx110, vy110, vz110).setColor(colY);
+    vc.addVertex(vx111, vy111, vz111).setColor(colY); vc.addVertex(vx011, vy011, vz011).setColor(colY);
+    vc.addVertex(vx001, vy001, vz001).setColor(colY); vc.addVertex(vx101, vy101, vz101).setColor(colY);
+    vc.addVertex(vx100, vy100, vz100).setColor(colY); vc.addVertex(vx000, vy000, vz000).setColor(colY);
+
+    // +Z / -Z
+    vc.addVertex(vx001, vy001, vz001).setColor(colZ); vc.addVertex(vx101, vy101, vz101).setColor(colZ);
+    vc.addVertex(vx111, vy111, vz111).setColor(colZ); vc.addVertex(vx011, vy011, vz011).setColor(colZ);
+    vc.addVertex(vx100, vy100, vz100).setColor(colZ); vc.addVertex(vx000, vy000, vz000).setColor(colZ);
+    vc.addVertex(vx010, vy010, vz010).setColor(colZ); vc.addVertex(vx110, vy110, vz110).setColor(colZ);
+
+    // +X / -X
+    vc.addVertex(vx101, vy101, vz101).setColor(colX); vc.addVertex(vx100, vy100, vz100).setColor(colX);
+    vc.addVertex(vx110, vy110, vz110).setColor(colX); vc.addVertex(vx111, vy111, vz111).setColor(colX);
+    vc.addVertex(vx000, vy000, vz000).setColor(colX); vc.addVertex(vx001, vy001, vz001).setColor(colX);
+    vc.addVertex(vx011, vy011, vz011).setColor(colX); vc.addVertex(vx010, vy010, vz010).setColor(colX);
   }
 
   private static void emitVoxelStarBox(

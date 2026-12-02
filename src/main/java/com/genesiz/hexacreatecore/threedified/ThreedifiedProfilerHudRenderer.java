@@ -37,6 +37,7 @@ public final class ThreedifiedProfilerHudRenderer {
   private static final TextEffectStyle WARN_STYLE = TextEffectStyle.outline(0xFFFACC15, 0xFFFFFFFF);
   private static final TextEffectStyle HOT_STYLE = TextEffectStyle.outline(0xFFF87171, 0xFFFFFFFF);
 
+
   private ThreedifiedProfilerHudRenderer() {}
 
   public static void resetSmoothing() {
@@ -55,7 +56,7 @@ public final class ThreedifiedProfilerHudRenderer {
   private static final float BODY_H = 146.0f;
   private static final float HEADER_CENTER_Y = -66.0f;
   private static final float BODY_CENTER_Y = HEADER_CENTER_Y + (HEADER_H * 0.5f) + 6.0f + (BODY_H * 0.5f);
-  private static final float BLAME_W = 264.0f;
+  private static final float BLAME_W = 296.0f;
   private static final float BLAME_TOP_Y = HEADER_CENTER_Y - (HEADER_H * 0.5f);
   private static final float BLAME_BOTTOM_Y = BODY_CENTER_Y + (BODY_H * 0.5f);
   private static final float BLAME_H = BLAME_BOTTOM_Y - BLAME_TOP_Y;
@@ -90,7 +91,7 @@ public final class ThreedifiedProfilerHudRenderer {
     return BLAME_W;
   }
 
-  private static Vec3 projectEyeOntoBlamePanel(Minecraft mc) {
+  private static Vec3 projectEyeOntoHud(Minecraft mc) {
     if (smoothedHudPos == null || mc.player == null) return null;
     Vec3 camPos = mc.gameRenderer.getMainCamera().getPosition();
     Vec3 rayDir = mc.player.getViewVector(1.0f);
@@ -111,13 +112,42 @@ public final class ThreedifiedProfilerHudRenderer {
 
     Vec3 hitWorld = camPos.add(rayDir.scale(t));
     Vec3 rel = hitWorld.subtract(smoothedHudPos);
-    double hudX = rel.dot(axisX) / HUD_SCALE;
-    double hudY = rel.dot(axisY) / HUD_SCALE;
+    return new Vec3(rel.dot(axisX) / HUD_SCALE, rel.dot(axisY) / HUD_SCALE, 0.0);
+  }
+
+  private static boolean isAimingAtCategoryOrBreakdown(Minecraft mc) {
+    Vec3 hud = projectEyeOntoHud(mc);
+    if (hud == null) return false;
+
+    String cat = ThreedifiedProfiler.getActiveCategory();
+    String modeTag = ThreedifiedProfiler.isAnchored() ? " [PIN]" : "";
+    int catIdx = ThreedifiedProfiler.getActiveCategoryIndex() + 1;
+    int catTotal = ThreedifiedProfiler.getCategoryCount();
+    String headerText = "< " + cat + " (" + catIdx + "/" + catTotal + ")" + modeTag + " >";
+    float headerW = Math.max(LEFT_W, mc.font.width(headerText) + 16.0f);
+
+    float leftEdge = -(TOTAL_W * 0.5f);
+    float headerTop = HEADER_CENTER_Y - (HEADER_H * 0.5f);
+    float headerBot = HEADER_CENTER_Y + (HEADER_H * 0.5f);
+    boolean inRedHeader = hud.x >= leftEdge && (leftEdge + headerW) >= hud.x
+    && hud.y >= headerTop && headerBot >= hud.y;
+
+    float bodyTop = BODY_CENTER_Y - (BODY_H * 0.5f);
+    float bodyBot = BODY_CENTER_Y + (BODY_H * 0.5f);
+    boolean inGreenBox = hud.x >= leftEdge && (leftEdge + LEFT_W) >= hud.x
+    && hud.y >= bodyTop && bodyBot >= hud.y;
+
+    return inRedHeader || inGreenBox;
+  }
+
+  private static Vec3 projectEyeOntoBlamePanel(Minecraft mc) {
+    Vec3 hud = projectEyeOntoHud(mc);
+    if (hud == null) return null;
 
     float activeW = getActiveBlameWidth(mc.font);
     float activeCenterX = RIGHT_CENTER_X + (RIGHT_W * 0.5f) + PANEL_GAP + (activeW * 0.5f);
-    double localX = hudX - activeCenterX;
-    double localY = hudY - BLAME_CENTER_Y;
+    double localX = hud.x - activeCenterX;
+    double localY = hud.y - BLAME_CENTER_Y;
     if (Math.abs(localX) > activeW * 0.5 || Math.abs(localY) > BLAME_H * 0.5) return null;
     return new Vec3(localX, localY, 0.0);
   }
@@ -152,21 +182,12 @@ public final class ThreedifiedProfilerHudRenderer {
   public static void onMouseScroll(InputEvent.MouseScrollingEvent event) {
     if (!ThreedifiedProfiler.isVisible()) return;
     Minecraft mc = Minecraft.getInstance();
-    if (mc.screen != null || mc.player == null || smoothedHudPos == null) return;
+    if (mc.screen != null || mc.player == null) return;
 
-    // Allow scrolling to switch category when looking toward the floating header box (or holding Alt)
-    Vec3 camPos = mc.gameRenderer.getMainCamera().getPosition();
-    Vec3 look = mc.player.getLookAngle();
-    Vec3 headerWorld = smoothedHudPos.add(0.0, 0.72, 0.0);
-    Vec3 toHeader = headerWorld.subtract(camPos);
-    double dist = toHeader.length();
-    if (dist > 0.25 && dist < 12.0) {
-      double dot = toHeader.normalize().dot(look);
-      if (dot >= 0.94 || net.minecraft.client.gui.screens.Screen.hasAltDown()) {
-        int dir = event.getScrollDeltaY() > 0 ? -1 : 1;
-        ThreedifiedProfiler.cycleCategory(dir);
-        event.setCanceled(true);
-      }
+    if (isAimingAtCategoryOrBreakdown(mc) || net.minecraft.client.gui.screens.Screen.hasAltDown()) {
+      int dir = event.getScrollDeltaY() > 0 ? -1 : 1;
+      ThreedifiedProfiler.cycleCategory(dir);
+      event.setCanceled(true);
     }
   }
 
@@ -596,11 +617,11 @@ public final class ThreedifiedProfilerHudRenderer {
 
             boolean isHovered = (i == hoveredBlameRow);
             TextEffectStyle st = isHovered ? TITLE_STYLE
-              : ((item.sharePct() >= 15.0) ? HOT_STYLE
-                : ((item.sharePct() >= 5.0) ? WARN_STYLE : GOOD_STYLE));
+              : ((item.estMs() >= 2.0 || item.sharePct() >= 18.0) ? HOT_STYLE
+                : ((item.estMs() >= 0.7 || item.sharePct() >= 7.0) ? WARN_STYLE : GOOD_STYLE));
             String tag = "PACK".equals(item.tag()) ? "[P]" : "[M]";
             String rawName = item.name();
-            String suffix = String.format(" %.1f%%", item.sharePct());
+            String suffix = String.format(" %.1f%% (%.1fms)", item.sharePct(), item.estMs());
             String prefix = (isHovered ? "> " : "") + (i + 1) + "." + tag + " ";
             String line = prefix + rawName + suffix;
             while (font.width(line) > colW - 2.0f && rawName.length() > 4) {
@@ -609,6 +630,7 @@ public final class ThreedifiedProfilerHudRenderer {
             }
             ThreeDifiedTextRenderer.draw3D(poseStack, bufferSource, font, line, cx, cy, st);
           }
+
         }
       }
 
