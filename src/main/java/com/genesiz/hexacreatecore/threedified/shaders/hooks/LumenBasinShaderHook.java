@@ -16,6 +16,8 @@ public final class LumenBasinShaderHook {
   private float yTop = 0.8125f;
   private float seedX = 0.0f;
   private float seedZ = 0.0f;
+  private int lodGrid = 4;
+  private boolean drawTop = true;
 
   private LumenBasinShaderHook(ShaderDictionary dictionary) {
     this.dictionary = dictionary;
@@ -40,12 +42,19 @@ public final class LumenBasinShaderHook {
     return this;
   }
 
+  public LumenBasinShaderHook lod(int grid, boolean drawTop) {
+    this.lodGrid = grid;
+    this.drawTop = drawTop;
+    return this;
+  }
+
   public void render(PoseStack poseStack, MultiBufferSource bufferSource, float timeSeconds) {
     LumenBasinLiquidRenderer.render(
       bufferSource.getBuffer(RawGeometry.AMBIANCE_WATER),
       poseStack.last().pose(),
       minXZ, maxXZ, yBot, yTop,
-      seedX, seedZ, timeSeconds, dictionary
+      seedX, seedZ, timeSeconds, dictionary,
+      lodGrid, drawTop
     );
   }
 }

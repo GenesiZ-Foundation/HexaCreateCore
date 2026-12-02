@@ -15,6 +15,20 @@
     "compat.DeferredHolderGuardMixin"
   ],
   "client": [
+    "HexaCreateCoreProfilerMixin$SkyConstellationProf",
+    "HexaCreateCoreProfilerMixin$WorldConstellationProf",
+    "HexaCreateCoreProfilerMixin$AttunementAltarProf",
+    "HexaCreateCoreProfilerMixin$ThreeDifiedUiProf",
+    "HexaCreateCoreProfilerMixin$CustomTooltipProf",
+    "HexaCreateCoreProfilerMixin$HologramProf",
+    "HexaCreateCoreProfilerMixin$HexArcaneGridProf",
+    "HexaCreateCoreProfilerMixin$HexStackHudProf",
+    "HexaCreateCoreProfilerMixin$HexGridTickProf",
+    "HexaCreateCoreProfilerMixin$EverbookRiftProf",
+    "HexaCreateCoreProfilerMixin$WormholeRenderProf",
+    "HexaCreateCoreProfilerMixin$WonderumDraftProf",
+    "HexaCreateCoreProfilerMixin$DragonArenaProf",
+    "HexaCreateCoreProfilerMixin$DifficultyRingProf",
     "SoundEngineMixin",
     "BossHealthOverlayMixin",
     "ClientLevelMixin",
@@ -36,7 +50,10 @@
     "compat.AstralLumenArrayMixin$ReplaceArrayVisualsMixin",
     "compat.AstralAttunementAltarMixin",
     "compat.AstralItemAttunementMixin",
-    "compat.AstralWorldConstellationMixin"
+    "compat.AstralWorldConstellationMixin",
+    "compat.AstralSkyUnhookMixin$DisableCustomSkyboxMixin",
+    "compat.AstralSkyUnhookMixin$ThreedifySkyConstellationsMixin",
+    "compat.AstralSkyUnhookMixin$AstrolabeLineMatchMixin"
   ],
   "injectors": {
     "defaultRequire": 1

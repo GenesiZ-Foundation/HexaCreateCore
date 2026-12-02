@@ -20,6 +20,7 @@ import hellfirepvp.astralsorcery.client.util.SphereBuilder;
 import hellfirepvp.astralsorcery.common.util.data.ColorWrapper;
 import hellfirepvp.astralsorcery.common.util.data.Vector3;
 import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
@@ -39,6 +40,9 @@ public final class AstralThreedifiedVfxRenderer {
 
   private static final Matrix4f IDENTITY = new Matrix4f();
   private static final Vector3 OFFSET_SCRATCH = new Vector3();
+
+  private static final Long2IntOpenHashMap BEAM_RGB_CACHE = new Long2IntOpenHashMap(64);
+  private static long cachedBeamRgbTick = Long.MIN_VALUE;
 
   private static Field beamFromSizeField;
   private static Field beamToSizeField;
@@ -123,7 +127,6 @@ public final class AstralThreedifiedVfxRenderer {
     MultiBufferSource.BufferSource bufferSource = mc.renderBuffers().bufferSource();
     PoseStack poseStack = new PoseStack();
 
-    // First pass: find the strongest alpha per unique beam endpoint pair so overlapping refresh beams never blink
     Long2FloatOpenHashMap peakBeamAlpha = new Long2FloatOpenHashMap(32);
     peakBeamAlpha.defaultReturnValue(-1.0f);
     for (List<EntityVisualFX> list : effects.values()) {
@@ -141,7 +144,6 @@ public final class AstralThreedifiedVfxRenderer {
         }
       }
     }
-
     LongOpenHashSet renderedBeamPairs = new LongOpenHashSet(32);
 
     RenderSystem.enableDepthTest();
@@ -152,7 +154,7 @@ public final class AstralThreedifiedVfxRenderer {
 
     for (List<EntityVisualFX> list : effects.values()) {
       if (list == null || list.isEmpty()) continue;
-      for (int i = 0, len = list.size(); i < len; i++) {
+      for (int i = 0, len = list.size(); len > i; i++) {
         EntityVisualFX fx = list.get(i);
         if (fx == null || fx.isRemoved()) continue;
 
@@ -199,13 +201,13 @@ public final class AstralThreedifiedVfxRenderer {
         }
 
         float alphaF = Mth.clamp(fx.getAlpha(partialTick), 0.0f, 1.0f);
-        if (alphaF <= 0.008f) continue;
+        if (!(alphaF > 0.008f)) continue;
 
         ColorWrapper cw = fx.getColor(partialTick);
         int rgb = (cw != null) ? (cw.getColor() & 0x00FFFFFF) : 0x78B8FF;
         float cwAlpha = (cw != null) ? (cw.getAlpha() / 255.0f) : 1.0f;
         float finalAlpha = Mth.clamp(alphaF * cwAlpha * distFade, 0.0f, 1.0f);
-        if (finalAlpha <= 0.008f) continue;
+        if (!(finalAlpha > 0.008f)) continue;
 
         float scale = fx.getScale(partialTick);
         int seedHash = System.identityHashCode(fx);
@@ -213,28 +215,27 @@ public final class AstralThreedifiedVfxRenderer {
         if (fx instanceof VFXLightBeam beam) {
           renderVolumetricBeam(poseStack, bufferSource, renderedBeamPairs, peakBeamAlpha, beam, rx, ry, rz, camX, camY, camZ, scale, rgb, cwAlpha * distFade, seedHash, timeSec, partialTick);
         } else if (fx instanceof VFXLightning lightning) {
-          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.ASTRAL_VOLUMETRIC);
           renderLightning(vc, lightning, camX, camY, camZ, scale, rgb, finalAlpha, partialTick);
         } else if (fx instanceof VFXColorSphere sphere) {
-          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.ASTRAL_VOLUMETRIC);
           renderColorSphere(vc, sphere, rx, ry, rz, scale, rgb, finalAlpha);
         } else if (fx instanceof VFXCube cube) {
-          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+          VertexConsumer vc = bufferSource.getBuffer(RawGeometry.ASTRAL_VOLUMETRIC);
           renderCube(vc, cube, rx, ry, rz, scale, rgb, finalAlpha, partialTick);
         } else {
           float roll = (fx instanceof VFXFacingParticle fp) ? extractRoll(fp) : 0.0f;
-          int shells = (distSq <= 256.0f) ? 3 : 2;
+          int shells = (distSq > 64.0f || 0.38f > scale) ? 1 : 3;
           float effectiveAlpha = finalAlpha * computeLifetimeFade(fx, partialTick);
-          renderVolumetricStar(poseStack, bufferSource, rx, ry, rz, scale, roll, rgb, effectiveAlpha, shells, seedHash, timeSec);
+          renderVolumetricStar(bufferSource, rx, ry, rz, scale, roll, rgb, effectiveAlpha, shells, seedHash, timeSec);
         }
       }
     }
 
-    bufferSource.endBatch(RawGeometry.DIALOGUE_SOLID);
+    bufferSource.endBatch(RawGeometry.ASTRAL_VOLUMETRIC);
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
   }
-
 
   private static float extractRoll(VFXFacingParticle fp) {
     try {
@@ -248,81 +249,78 @@ public final class AstralThreedifiedVfxRenderer {
     }
   }
 
+  private static final Matrix4f STAR_MAT = new Matrix4f();
+  private static final org.joml.Vector3f STAR_VIEW_DIR = new org.joml.Vector3f();
+  private static final MutableStarDictionary REUSABLE_STAR_DICT = new MutableStarDictionary();
+
+  private static final class MutableStarDictionary implements com.genesiz.hexacreatecore.threedified.volumetrics.dictionaries.VolumetricDictionary {
+    int coreRgb;
+    int armRgb;
+    float phaseSeed;
+    float alphaMult;
+
+    void set(int baseRgb, float phaseSeed, float alphaMult) {
+      int clean = baseRgb & 0x00FFFFFF;
+      this.armRgb = com.genesiz.hexacreatecore.threedified.shaders.dictionaries.ShaderDictionary.lerpArgb(0xFF000000 | clean, 0xFFFFFFFF, 0.52f) & 0x00FFFFFF;
+      this.coreRgb = com.genesiz.hexacreatecore.threedified.shaders.dictionaries.ShaderDictionary.lerpArgb(0xFF000000 | clean, 0xFFFFFFFF, 0.88f) & 0x00FFFFFF;
+      this.phaseSeed = phaseSeed;
+      this.alphaMult = Mth.clamp(alphaMult, 0.0f, 1.0f);
+    }
+
+    @Override
+    public int sampleShellArgb(float radialT, float branchT, float normZ, float shellT, float timeSeconds) {
+      if (!(alphaMult > 0.005f)) return armRgb;
+      float rT = Mth.clamp(radialT, 0.0f, 1.0f);
+      float sT = Mth.clamp(shellT, 0.0f, 1.0f);
+      float twinkle = 0.88f + 0.12f * Mth.sin(timeSeconds * 3.8f + phaseSeed * Mth.TWO_PI);
+      float hotMix = Mth.clamp((1.0f - rT * 0.65f) * (1.0f - sT * 0.75f), 0.0f, 1.0f);
+      int rgb = com.genesiz.hexacreatecore.threedified.shaders.dictionaries.ShaderDictionary.lerpArgb(0xFF000000 | armRgb, 0xFF000000 | coreRgb, hotMix) & 0x00FFFFFF;
+      float branchFalloff = 1.0f - rT * 0.36f;
+      float shellAlpha = (0.01f >= sT)
+        ? (238.0f * branchFalloff)
+        : (68.0f * (1.0f - sT * 0.55f) * (1.0f - rT * 0.45f));
+      int alpha = Mth.clamp(Math.round(shellAlpha * twinkle * alphaMult), 0, 248);
+      return (alpha << 24) | rgb;
+    }
+  }
+
   private static void renderVolumetricStar(
-    PoseStack ps, MultiBufferSource bufferSource,
+    MultiBufferSource bufferSource,
     float rx, float ry, float rz,
     float scale, float rollRad, int rgb, float alpha,
     int shells, int seedHash, float timeSec
   ) {
-    if (alpha <= 0.01f) return;
+    if (!(alpha > 0.01f)) return;
 
     float branchLen = Math.max(0.055f, scale * 0.42f) * (0.35f + 0.65f * alpha);
     float baseRad = branchLen * 0.25f;
 
     float phase = (seedHash & 0xFFFF) / 65535.0f;
-    float speedX = (((seedHash >>> 4) & 0xFF) / 127.5f - 1.0f) * 1.25f;
-    float speedY = (((seedHash >>> 12) & 0xFF) / 127.5f - 1.0f) * 1.45f;
-    float speedZ = (((seedHash >>> 20) & 0xFF) / 127.5f - 1.0f) * 1.15f;
-    if (Math.abs(speedY) < 0.35f) speedY = (speedY >= 0 ? 0.60f : -0.60f);
+    float speedX = ((Integer.rotateRight(seedHash, 4) & 0xFF) / 127.5f - 1.0f) * 1.25f;
+    float speedY = ((Integer.rotateRight(seedHash, 12) & 0xFF) / 127.5f - 1.0f) * 1.45f;
+    float speedZ = ((Integer.rotateRight(seedHash, 20) & 0xFF) / 127.5f - 1.0f) * 1.15f;
+    if (0.35f > Math.abs(speedY)) speedY = (speedY >= 0.0f ? 0.60f : -0.60f);
 
-    ps.pushPose();
-    ps.translate(rx, ry, rz);
-    ps.mulPose(Axis.YP.rotation(phase * Mth.TWO_PI + timeSec * speedY));
-    ps.mulPose(Axis.XP.rotation((phase * 3.1f) + timeSec * speedX + rollRad));
-    ps.mulPose(Axis.ZP.rotation((phase * 5.2f) + timeSec * speedZ));
+    STAR_MAT.translation(rx, ry, rz)
+      .rotateY(phase * Mth.TWO_PI + timeSec * speedY)
+      .rotateX((phase * 3.1f) + timeSec * speedX + rollRad)
+      .rotateZ((phase * 5.2f) + timeSec * speedZ);
 
-    var starDict = new AltarSixBranchStarDictionary(rgb, phase, alpha);
-    VolumetricHook.bind(starDict)
-      .at(0.0f, 0.0f, 0.0f)
-      .autoFlush(false)
-      .renderSixBranchStar(ps, bufferSource, branchLen, baseRad, shells, timeSec);
-    ps.popPose();
+    float invLen = Mth.invSqrt(Math.max(1.0e-6f, rx * rx + ry * ry + rz * rz));
+    STAR_VIEW_DIR.set(-rx * invLen, -ry * invLen, -rz * invLen);
+    // Transform world view direction into star-local space via transpose of 3x3 rotation
+    float lx = STAR_MAT.m00() * STAR_VIEW_DIR.x + STAR_MAT.m01() * STAR_VIEW_DIR.y + STAR_MAT.m02() * STAR_VIEW_DIR.z;
+    float ly = STAR_MAT.m10() * STAR_VIEW_DIR.x + STAR_MAT.m11() * STAR_VIEW_DIR.y + STAR_MAT.m12() * STAR_VIEW_DIR.z;
+    float lz = STAR_MAT.m20() * STAR_VIEW_DIR.x + STAR_MAT.m21() * STAR_VIEW_DIR.y + STAR_MAT.m22() * STAR_VIEW_DIR.z;
+    STAR_VIEW_DIR.set(lx, ly, lz);
+
+    REUSABLE_STAR_DICT.set(rgb, phase, alpha);
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.ASTRAL_VOLUMETRIC);
+    com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.emitSixBranchStarVolume(
+      vc, STAR_MAT, STAR_VIEW_DIR, 0.0f, 0.0f, 0.0f, branchLen, baseRad, shells, 8, timeSec, REUSABLE_STAR_DICT
+    );
   }
 
-  private static void renderVolumetricBeam(
-    PoseStack ps, MultiBufferSource bufferSource, LongOpenHashSet renderedBeamPairs,
-    VFXLightBeam beam, float x0, float y0, float z0,
-    double camX, double camY, double camZ,
-    float scale, int rgb, float alpha, int seedHash, float timeSec, float partialTick
-  ) {
-    float effectiveAlpha = Mth.clamp(alpha * computeLifetimeFade(beam, partialTick), 0.0f, 1.0f);
-    if (effectiveAlpha <= 0.01f) return;
-
-    Vector3 toPos = beam.getInterpolatedToPos(partialTick);
-    if (toPos == null) return;
-
-    float x1 = (float) (toPos.getX() - camX);
-    float y1 = (float) (toPos.getY() - camY);
-    float z1 = (float) (toPos.getZ() - camZ);
-
-    // Collision-free symmetric endpoint key so only exact A->B and B->A reverse pairs deduplicate
-    long hA = (((long) Math.round((x0 + camX) * 4.0)) * 73856093L)
-            ^ (((long) Math.round((y0 + camY) * 4.0)) * 19349663L)
-            ^ (((long) Math.round((z0 + camZ) * 4.0)) * 83492791L);
-    long hB = (((long) Math.round(toPos.getX() * 4.0)) * 73856093L)
-            ^ (((long) Math.round(toPos.getY() * 4.0)) * 19349663L)
-            ^ (((long) Math.round(toPos.getZ() * 4.0)) * 83492791L);
-    long lo = Math.min(hA, hB);
-    long hi = Math.max(hA, hB);
-    long pairKey = (lo * 0x9E3779B97F4A7C15L) + hi;
-    if (!renderedBeamPairs.add(pairKey)) return;
-
-    float rad = 0.08f * Math.max(0.25f, scale);
-    try {
-      if (beamFromSizeField != null) {
-        rad = (float) (beamFromSizeField.getDouble(beam) * 0.25 * Math.max(0.25f, scale));
-      }
-    } catch (Throwable ignored) {}
-
-    // Gently swell on fade-in and narrow on fade-out alongside opacity
-    rad *= (0.45f + 0.55f * effectiveAlpha);
-
-    float phase = (seedHash & 0xFFFF) / 65535.0f;
-    var rayDict = new ConstellationRayVolumetricDictionary(rgb, phase, effectiveAlpha);
-    VolumetricHook.bind(rayDict)
-      .autoFlush(false)
-      .renderConstellationRay(ps, bufferSource, x0, y0, z0, x1, y1, z1, Math.max(0.025f, rad), 3, 6, timeSec);
-  }
 
   private static void renderColorSphere(
     VertexConsumer vc, VFXColorSphere sphere,
@@ -408,7 +406,6 @@ public final class AstralThreedifiedVfxRenderer {
     }
   }
 
-
   private static float computeLifetimeFade(EntityVisualFX fx, float partialTick) {
     try {
       if (ageField != null && maxAgeField != null) {
@@ -416,7 +413,6 @@ public final class AstralThreedifiedVfxRenderer {
         if (maxAge > 0) {
           float ageF = Math.max(0.0f, ageField.getInt(fx) + partialTick);
           float lifeT = Mth.clamp(ageF / maxAge, 0.0f, 1.0f);
-          // Smooth 0% -> 100% hermite fade-in over first 25% of lifetime, and 100% -> 0% fade-out over final 35%
           float inRaw = Mth.clamp(lifeT / 0.25f, 0.0f, 1.0f);
           float fadeIn = inRaw * inRaw * (3.0f - 2.0f * inRaw);
           float outRaw = Mth.clamp((1.0f - lifeT) / 0.35f, 0.0f, 1.0f);
@@ -444,11 +440,23 @@ public final class AstralThreedifiedVfxRenderer {
     Minecraft mc = Minecraft.getInstance();
     if (mc == null || mc.level == null) return fallbackRgb;
 
+    long gameTime = mc.level.getGameTime();
+    if (gameTime != cachedBeamRgbTick) {
+      cachedBeamRgbTick = gameTime;
+      BEAM_RGB_CACHE.clear();
+      BEAM_RGB_CACHE.defaultReturnValue(Integer.MIN_VALUE);
+    }
+
     int bx = Mth.floor(wx);
     int by = Mth.floor(wy);
     int bz = Mth.floor(wz);
-    BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
+    long cacheKey = BlockPos.asLong(bx, by, bz);
+    int cached = BEAM_RGB_CACHE.get(cacheKey);
+    if (cached != Integer.MIN_VALUE) {
+      return cached;
+    }
 
+    BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
     for (int dy = -2; dy <= 1; dy++) {
       for (int dz = -8; dz <= 8; dz++) {
         for (int dx = -8; dx <= 8; dx++) {
@@ -458,13 +466,16 @@ public final class AstralThreedifiedVfxRenderer {
             if (optCst.isPresent()) {
               ColorWrapper cstCol = optCst.get().getConstellationColor();
               if (cstCol != null) {
-                return cstCol.getColor() & 0x00FFFFFF;
+                int resolved = cstCol.getColor() & 0x00FFFFFF;
+                BEAM_RGB_CACHE.put(cacheKey, resolved);
+                return resolved;
               }
             }
           }
         }
       }
     }
+    BEAM_RGB_CACHE.put(cacheKey, fallbackRgb);
     return fallbackRgb;
   }
 
@@ -512,17 +523,18 @@ public final class AstralThreedifiedVfxRenderer {
       float pillarHalfW = Math.max(0.24f, rad * 2.5f);
       var pillarDict = new LumenLightPillarDictionary(beamRgb, false, effectiveAlpha, phase, 1.75f);
       VolumetricHook.bind(pillarDict)
+        .renderType(RawGeometry.ASTRAL_VOLUMETRIC)
         .at(x0, y0, z0)
         .autoFlush(false)
-        .renderLightPillar(ps, bufferSource, pillarHalfW, dy, 5, 12, timeSec);
+        .renderLightPillar(ps, bufferSource, pillarHalfW, dy, 4, 8, timeSec);
       return;
     }
 
     var rayDict = new ConstellationRayVolumetricDictionary(beamRgb, phase, effectiveAlpha);
     VolumetricHook.bind(rayDict)
+      .renderType(RawGeometry.ASTRAL_VOLUMETRIC)
       .autoFlush(false)
       .renderConstellationRay(ps, bufferSource, x0, y0, z0, x1, y1, z1, Math.max(0.025f, rad), 3, 6, timeSec);
   }
-
 }
 

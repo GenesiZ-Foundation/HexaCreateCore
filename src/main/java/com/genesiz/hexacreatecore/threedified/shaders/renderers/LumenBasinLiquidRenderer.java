@@ -14,6 +14,15 @@ public final class LumenBasinLiquidRenderer {
 
   private static final ResourceLocation WATER_STILL_TEX = ResourceLocation.withDefaultNamespace("block/water_still");
   private static final int FULLBRIGHT = 15728880;
+  private static final int MAX_GRID = 4;
+  private static final int STRIDE = MAX_GRID + 1;
+
+  private static final float[] GRID_Y = new float[STRIDE * STRIDE];
+  private static final int[] GRID_COL = new int[STRIDE * STRIDE];
+  private static final float[] GRID_U = new float[STRIDE];
+  private static final float[] GRID_V = new float[STRIDE];
+
+  private static TextureAtlasSprite cachedWaterSprite = null;
 
   private LumenBasinLiquidRenderer() {}
 
@@ -23,53 +32,80 @@ public final class LumenBasinLiquidRenderer {
     float worldSeedX, float worldSeedZ,
     float timeSeconds, ShaderDictionary dictionary
   ) {
-    @SuppressWarnings("deprecation")
-    TextureAtlasSprite sprite = Minecraft.getInstance()
-      .getTextureAtlas(TextureAtlas.LOCATION_BLOCKS)
-      .apply(WATER_STILL_TEX);
+    render(vc, mat, minXZ, maxXZ, yBot, yTop, worldSeedX, worldSeedZ, timeSeconds, dictionary, 4, true);
+  }
+
+  public static void render(
+    VertexConsumer vc, Matrix4f mat,
+    float minXZ, float maxXZ, float yBot, float yTop,
+    float worldSeedX, float worldSeedZ,
+    float timeSeconds, ShaderDictionary dictionary,
+    int lodGrid, boolean drawTop
+  ) {
+    TextureAtlasSprite sprite = cachedWaterSprite;
+    if (sprite == null) {
+      @SuppressWarnings("deprecation")
+      TextureAtlasSprite fetched = Minecraft.getInstance()
+        .getTextureAtlas(TextureAtlas.LOCATION_BLOCKS)
+        .apply(WATER_STILL_TEX);
+      cachedWaterSprite = fetched;
+      sprite = fetched;
+    }
     float u0 = sprite.getU0();
     float v0 = sprite.getV0();
     float u1 = sprite.getU1();
     float v1 = sprite.getV1();
 
-    int grid = 6;
-    float stepXZ = (maxXZ - minXZ) / grid;
-    float scrollU = ((timeSeconds * 0.08f) % 1.0f + 1.0f) % 1.0f;
-    float scrollV = ((timeSeconds * 0.055f) % 1.0f + 1.0f) % 1.0f;
-    float uSpan = (u1 - u0) * 0.6f;
-    float vSpan = (v1 - v0) * 0.6f;
+    if (drawTop) {
+      int grid = Mth.clamp(lodGrid, 1, MAX_GRID);
+      int count = grid + 1;
+      float invGrid = 1.0f / grid;
+      float spanXZ = maxXZ - minXZ;
+      float scrollU = ((timeSeconds * 0.08f) % 1.0f + 1.0f) % 1.0f;
+      float scrollV = ((timeSeconds * 0.055f) % 1.0f + 1.0f) % 1.0f;
+      float uSpan = (u1 - u0) * 0.6f;
+      float vSpan = (v1 - v0) * 0.6f;
 
-    for (int gz = 0; gz < grid; gz++) {
-      float zA = minXZ + gz * stepXZ;
-      float zB = zA + stepXZ;
-      float fzA = (float) gz / grid;
-      float fzB = (float) (gz + 1) / grid;
+      for (int i = 0; i < count; i++) {
+        float f = i * invGrid;
+        GRID_U[i] = u0 + ((f * 0.5f + scrollU * 0.5f) % 1.0f) * uSpan;
+        GRID_V[i] = v0 + ((f * 0.5f + scrollV * 0.5f) % 1.0f) * vSpan;
+      }
 
-      for (int gx = 0; gx < grid; gx++) {
-        float xA = minXZ + gx * stepXZ;
-        float xB = xA + stepXZ;
-        float fxA = (float) gx / grid;
-        float fxB = (float) (gx + 1) / grid;
+      for (int gz = 0; gz < count; gz++) {
+        float lz = minXZ + (gz * invGrid) * spanXZ;
+        int row = gz * STRIDE;
+        for (int gx = 0; gx < count; gx++) {
+          float lx = minXZ + (gx * invGrid) * spanXZ;
+          int idx = row + gx;
+          GRID_Y[idx] = sampleRippleY(yTop, worldSeedX + lx, worldSeedZ + lz, timeSeconds);
+          GRID_COL[idx] = sampleCell(dictionary, lx, lz, timeSeconds);
+        }
+      }
 
-        float y00 = sampleRippleY(yTop, worldSeedX + xA, worldSeedZ + zA, timeSeconds);
-        float y10 = sampleRippleY(yTop, worldSeedX + xB, worldSeedZ + zA, timeSeconds);
-        float y01 = sampleRippleY(yTop, worldSeedX + xA, worldSeedZ + zB, timeSeconds);
-        float y11 = sampleRippleY(yTop, worldSeedX + xB, worldSeedZ + zB, timeSeconds);
+      for (int gz = 0; gz < grid; gz++) {
+        float zA = minXZ + (gz * invGrid) * spanXZ;
+        float zB = minXZ + ((gz + 1) * invGrid) * spanXZ;
+        float tvA = GRID_V[gz];
+        float tvB = GRID_V[gz + 1];
+        int r0 = gz * STRIDE;
+        int r1 = (gz + 1) * STRIDE;
 
-        int c00 = sampleCell(dictionary, xA, zA, timeSeconds);
-        int c10 = sampleCell(dictionary, xB, zA, timeSeconds);
-        int c01 = sampleCell(dictionary, xA, zB, timeSeconds);
-        int c11 = sampleCell(dictionary, xB, zB, timeSeconds);
+        for (int gx = 0; gx < grid; gx++) {
+          float xA = minXZ + (gx * invGrid) * spanXZ;
+          float xB = minXZ + ((gx + 1) * invGrid) * spanXZ;
+          float tuA = GRID_U[gx];
+          float tuB = GRID_U[gx + 1];
+          int i00 = r0 + gx;
+          int i10 = i00 + 1;
+          int i01 = r1 + gx;
+          int i11 = i01 + 1;
 
-        float tuA = u0 + ((fxA * 0.5f + scrollU * 0.5f) % 1.0f) * uSpan;
-        float tuB = u0 + ((fxB * 0.5f + scrollU * 0.5f) % 1.0f) * uSpan;
-        float tvA = v0 + ((fzA * 0.5f + scrollV * 0.5f) % 1.0f) * vSpan;
-        float tvB = v0 + ((fzB * 0.5f + scrollV * 0.5f) % 1.0f) * vSpan;
-
-        RawGeometry.texturedVertex(vc, mat, xB, y11, zB, tuB, tvB, c11, FULLBRIGHT);
-        RawGeometry.texturedVertex(vc, mat, xA, y01, zB, tuA, tvB, c01, FULLBRIGHT);
-        RawGeometry.texturedVertex(vc, mat, xA, y00, zA, tuA, tvA, c00, FULLBRIGHT);
-        RawGeometry.texturedVertex(vc, mat, xB, y10, zA, tuB, tvA, c10, FULLBRIGHT);
+          RawGeometry.texturedVertex(vc, mat, xB, GRID_Y[i11], zB, tuB, tvB, GRID_COL[i11], FULLBRIGHT);
+          RawGeometry.texturedVertex(vc, mat, xA, GRID_Y[i01], zB, tuA, tvB, GRID_COL[i01], FULLBRIGHT);
+          RawGeometry.texturedVertex(vc, mat, xA, GRID_Y[i00], zA, tuA, tvA, GRID_COL[i00], FULLBRIGHT);
+          RawGeometry.texturedVertex(vc, mat, xB, GRID_Y[i10], zA, tuB, tvA, GRID_COL[i10], FULLBRIGHT);
+        }
       }
     }
 
@@ -106,4 +142,3 @@ public final class LumenBasinLiquidRenderer {
     RawGeometry.texturedVertex(vc, mat, x0, yBot, z0, u0, v1, botCol, FULLBRIGHT);
   }
 }
-

@@ -1,24 +1,12 @@
-/*
- * THIS PART OF THE CODE IS MEANT FOR DEVELOPERS
- * */
 package com.genesiz.hexacreatecore.threedified.volumetrics.hooks;
 
+import com.genesiz.hexacreatecore.threedified.RawGeometry;
 import com.genesiz.hexacreatecore.threedified.volumetrics.dictionaries.VolumetricDictionary;
 import com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine;
 import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.client.renderer.MultiBufferSource;
+import net.minecraft.client.renderer.RenderType;
 
-/* FULL BREAKDOWN:
- *
- * -> Fluent builder hook for rendering multi-shell 3D volumetric envelopes via UnifiedVolumetricEngine
- *
- * [.bind()] is self explanatory
- * [.at()/.coreSize()/.eventHorizon()/.autoFlush()/.spherical()] fluent configuration setters
- * [.render()/.renderCoreOnly()/.renderHorizonOnly()] renders box or spherical volumetric shells
- * [.renderCrown()] renders a rift crown volumetric envelope
- * [.renderOilFire()] renders a layered oil-fire flame volume
- *
- * */
 public final class VolumetricHook {
 
   private final  VolumetricDictionary  dictionary;
@@ -32,6 +20,8 @@ public final class VolumetricHook {
   private        int                   shellCount = 4;
   private        boolean               autoFlush = true;
   private        boolean               spherical = false;
+  private        RenderType            targetRenderType = RawGeometry.DIALOGUE_SOLID;
+  private        int                   maxStars = -1;
 
   private VolumetricHook(VolumetricDictionary dictionary) {
     this.dictionary = dictionary;
@@ -68,6 +58,16 @@ public final class VolumetricHook {
 
   public VolumetricHook spherical(boolean spherical) {
     this.spherical = spherical;
+    return this;
+  }
+
+  public VolumetricHook renderType(RenderType renderType) {
+    this.targetRenderType = renderType;
+    return this;
+  }
+
+  public VolumetricHook maxStars(int maxStars) {
+    this.maxStars = maxStars;
     return this;
   }
 
@@ -193,19 +193,12 @@ public final class VolumetricHook {
     float timeSeconds
   ) {
     UnifiedVolumetricEngine.renderLightPillarVolume(
-      poseStack, bufferSource,
+      poseStack, bufferSource, targetRenderType,
       centerX, centerY, centerZ,
       halfWidth, pillarHeight,
       shellCount, heightSlices,
       timeSeconds, dictionary, autoFlush
     );
-  }
-
-  private int maxStars = -1;
-
-  public VolumetricHook maxStars(int maxStars) {
-    this.maxStars = maxStars;
-    return this;
   }
 
   public void renderSpiralGalaxy(
@@ -215,7 +208,7 @@ public final class VolumetricHook {
     float timeSeconds
   ) {
     UnifiedVolumetricEngine.renderSpiralGalaxyVolume(
-      poseStack, bufferSource,
+      poseStack, bufferSource, targetRenderType,
       centerX, centerY, centerZ,
       radiusX, radiusZ, diskThickness,
       angularSegments, radialRings, shellCount,
@@ -229,7 +222,7 @@ public final class VolumetricHook {
     float timeSeconds
   ) {
     UnifiedVolumetricEngine.renderSixBranchStarVolume(
-      poseStack, bufferSource,
+      poseStack, bufferSource, targetRenderType,
       centerX, centerY, centerZ,
       branchLength, baseRadius, shellCount,
       timeSeconds, dictionary, autoFlush
@@ -244,13 +237,10 @@ public final class VolumetricHook {
     float timeSeconds
   ) {
     UnifiedVolumetricEngine.renderConstellationRayVolume(
-      poseStack, bufferSource,
+      poseStack, bufferSource, targetRenderType,
       x0, y0, z0, x1, y1, z1,
       radius, shellCount, lengthSlices,
       timeSeconds, dictionary, autoFlush
     );
   }
-
-
 }
-

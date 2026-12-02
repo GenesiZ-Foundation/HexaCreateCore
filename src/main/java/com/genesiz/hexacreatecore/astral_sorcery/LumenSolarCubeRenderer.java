@@ -131,31 +131,18 @@ public final class LumenSolarCubeRenderer {
       flareRgb = ShaderDictionary.lerpArgb(0xFF000000 | rainbow, 0xFFFFFFFF, 0.52f) & 0x00FFFFFF;
       sunspotRgb = Mth.hsvToRgb(((timeSeconds * 0.22f) + 0.28f) % 1.0f, 0.92f, 0.82f) & 0x00FFFFFF;
     } else {
-      // Keep the lumen's true hue vibrant and dominant across the photosphere
       basePhotosphereRgb = ShaderDictionary.lerpArgb(0xFF000000 | cleanRgb, 0xFFFFFFFF, 0.14f) & 0x00FFFFFF;
       flareRgb = ShaderDictionary.lerpArgb(0xFF000000 | cleanRgb, 0xFFFFFFFF, 0.54f) & 0x00FFFFFF;
       sunspotRgb = ShaderDictionary.lerpArgb(0xFF000000 | cleanRgb, 0xFF1E1035, 0.24f) & 0x00FFFFFF;
     }
 
-    // MASK 1: Vibrant Base Photosphere Cube (writes depth cleanly)
-    RenderSystem.enableDepthTest();
-    RenderSystem.enableCull();
-    RenderSystem.depthMask(true);
-    RenderSystem.disableBlend();
-
-    VertexConsumer solidVc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    // 1) Opaque Photosphere Core (batched across all cubes in ASTRAL_SOLID)
+    VertexConsumer solidVc = bufferSource.getBuffer(RawGeometry.ASTRAL_SOLID);
     emitColoredCube(solidVc, m, coreHalf,
       ShaderDictionary.lerpArgb(0xFF000000 | basePhotosphereRgb, 0xFFFFFFFF, 0.12f) & 0x00FFFFFF,
       basePhotosphereRgb, 255);
-    if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-      bs.endBatch(RawGeometry.DIALOGUE_SOLID);
-    }
 
-    // MASK 2 & 3: Subtle Convection Shading & Soft Luminous Solar Flares
-    RenderSystem.enableBlend();
-    RenderSystem.defaultBlendFunc();
-    RenderSystem.depthMask(false);
-
+    // 2) Convection & Solar Flare Layers (batched across all cubes in RenderType.text)
     VertexConsumer plasmaVc = bufferSource.getBuffer(RenderType.text(SOLAR_PLASMA_TEX));
     float warpX = Mth.sin(timeSeconds * 1.15f) * 0.08f;
     float warpY = Mth.cos(timeSeconds * 0.95f) * 0.08f;
@@ -169,16 +156,9 @@ public final class LumenSolarCubeRenderer {
     emitTexturedPlasmaCube(plasmaVc, m, coreHalf + 0.002f, u1, v1, 1.15f, gentleShadeTint);
     emitTexturedPlasmaCube(plasmaVc, m, coreHalf + 0.004f, u2, v2, 0.95f, softFlareTint);
 
-    if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-      bs.endBatch(RenderType.text(SOLAR_PLASMA_TEX));
-    }
-
-    // Saturated Outer Volumetric Corona Shell matching the Lumen color
-    VertexConsumer coronaVc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    // 3) Translucent Outer Corona Shell (batched across all cubes in ASTRAL_VOLUMETRIC)
+    VertexConsumer coronaVc = bufferSource.getBuffer(RawGeometry.ASTRAL_VOLUMETRIC);
     emitColoredCube(coronaVc, m, coreHalf + coronaThickness * 0.45f, flareRgb, basePhotosphereRgb, 42);
-    if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-      bs.endBatch(RawGeometry.DIALOGUE_SOLID);
-    }
   }
 
   private static void emitColoredCube(VertexConsumer vc, Matrix4f m, float h, int topRgb, int sideRgb, int alpha) {

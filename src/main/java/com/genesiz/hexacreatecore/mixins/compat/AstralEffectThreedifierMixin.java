@@ -1,6 +1,7 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
 import com.genesiz.hexacreatecore.astral_sorcery.AstralThreedifiedVfxRenderer;
+import com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler;
 import hellfirepvp.astralsorcery.client.effect.EffectHandler;
 import hellfirepvp.astralsorcery.client.effect.EffectTemplate;
 import hellfirepvp.astralsorcery.client.effect.EntityVisualFX;
@@ -40,9 +41,13 @@ public abstract class AstralEffectThreedifierMixin {
     int frameId = System.identityHashCode(frustum) ^ Float.floatToIntBits(partialTick);
     if (this.hexacreatecore$lastRenderedFrame != frameId) {
       this.hexacreatecore$lastRenderedFrame = frameId;
-      AstralThreedifiedVfxRenderer.renderAllBatched(this.effects, camera, frustum, partialTick);
+      long t = ThreedifiedProfiler.start();
+      try {
+        AstralThreedifiedVfxRenderer.renderAllBatched(this.effects, camera, frustum, partialTick);
+      } finally {
+        ThreedifiedProfiler.stop("AstralVfx", t);
+      }
     }
     ci.cancel();
   }
 }
-

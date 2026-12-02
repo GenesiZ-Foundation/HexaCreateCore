@@ -61,21 +61,48 @@ public final class ThreedifiedAmbianceRenderer {
 
     AmbiancePlayerWake.updateFrame(mc.player, partialTick);
 
+    long t;
     if (mc.level.dimension() == Level.END) {
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       EndAuroraVolumetricHook.render(poseStack, bufferSource, camera, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("EndAurora", t);
     } else if (mc.level.dimension() == Level.OVERWORLD) {
       float simTicks = (mc.level.getGameTime() % 12000L) + partialTick;
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       OverworldGroundVolumetricHook.render(poseStack, bufferSource, mc.level, camera, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("GroundVol", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       GrassWindSurfaceHook.render(poseStack, bufferSource, mc.level, camera, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("GrassWind", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       WaterTideSurfaceHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("WaterTide", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       UnderwaterCausticVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("Caustics", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       LeafPatchSwayHook.render(poseStack, bufferSource, mc.level, camera, simTicks);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("LeafSway", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       PlantSwayHook.render(poseStack, bufferSource, mc.level, camera, simTicks);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("PlantSway", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       GodrayVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("Godrays", t);
     }
 
+    t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
     FootprintTrackerHook.render(poseStack, bufferSource, mc.level, camera, partialTick);
+    com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("Footprints", t);
 
+    t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
     com.mojang.blaze3d.systems.RenderSystem.enableDepthTest();
     com.mojang.blaze3d.systems.RenderSystem.enableBlend();
     com.mojang.blaze3d.systems.RenderSystem.defaultBlendFunc();
@@ -88,7 +115,7 @@ public final class ThreedifiedAmbianceRenderer {
 
     com.mojang.blaze3d.systems.RenderSystem.depthMask(true);
     com.mojang.blaze3d.systems.RenderSystem.enableCull();
-
+    com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("AmbiancePool", t);
   }
 
   @SubscribeEvent

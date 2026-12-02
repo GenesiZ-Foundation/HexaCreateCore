@@ -79,9 +79,8 @@ public final class AttunementAltarThreedifiedRenderer {
     RenderSystem.depthMask(false);
 
     if (active instanceof ItemAttunementRecipe.Active) {
-      // Item Attunement (500 ticks): cleanly growing & shrinking 3D spiral galaxy around the floating item
       float progress = Mth.clamp(tickF / 500.0f, 0.0f, 1.0f);
-      float envelope = Mth.sin(progress * Mth.PI); // Smooth 0 -> 1 -> 0 growth/shrink curve
+      float envelope = Mth.sin(progress * Mth.PI);
       float breathe = 0.86f + 0.14f * Mth.sin(timeSec * 3.2f);
       float radius = (0.45f + 3.45f * envelope) * breathe;
       float alpha = Mth.clamp(envelope * 1.35f, 0.0f, 1.0f);
@@ -89,7 +88,7 @@ public final class AttunementAltarThreedifiedRenderer {
       if (alpha > 0.01f && radius > 0.08f) {
         var galaxyDict = new SpiralGalaxyVolumetricDictionary(cstRgb, false, 4, alpha);
         VolumetricHook.bind(galaxyDict)
-          .at(0.5f, 1.35f, 0.5f)
+          .at(0.5f, 0.35f, 0.5f)
           .maxStars(nearLod ? 32 : 18)
           .autoFlush(false)
           .renderSpiralGalaxy(
@@ -100,9 +99,7 @@ public final class AttunementAltarThreedifiedRenderer {
           );
       }
     } else if (active instanceof PlayerAttunementRecipe.Active) {
-      // Player Attunement (800 ticks): repeating expanding galaxy waves that grow outward and fade away cleanly
       float totalProgress = Mth.clamp(tickF / 800.0f, 0.0f, 1.0f);
-      // Smoothly fade out the entire effect over the final 10% when attunement finishes
       float endFade = Mth.clamp((1.0f - totalProgress) / 0.10f, 0.0f, 1.0f);
       endFade = endFade * endFade * (3.0f - 2.0f * endFade);
 
@@ -144,4 +141,9 @@ public final class AttunementAltarThreedifiedRenderer {
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
   }
+
+  public static int getRecipeTick(AttunementRecipe.Active<?, ?> active) {
+    return extractRecipeTick(active);
+  }
+
 }

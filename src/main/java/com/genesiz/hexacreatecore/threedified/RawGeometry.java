@@ -63,6 +63,54 @@ public class RawGeometry {
     .createCompositeState(false)
   );
 
+  public static final RenderType SKY_CONSTELLATION = RenderType.create(
+    "sky_constellation",
+    DefaultVertexFormat.POSITION_COLOR,
+    VertexFormat.Mode.QUADS,
+    65536,
+    false,
+    false,
+    RenderType.CompositeState.builder()
+      .setShaderState(RenderStateShard.POSITION_COLOR_SHADER)
+      .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+      .setDepthTestState(RenderStateShard.NO_DEPTH_TEST)
+      .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+      .setCullState(RenderStateShard.NO_CULL)
+      .createCompositeState(false)
+  );
+
+  public static final RenderType ASTRAL_VOLUMETRIC = RenderType.create(
+    "astral_volumetric",
+    DefaultVertexFormat.POSITION_COLOR,
+    VertexFormat.Mode.QUADS,
+    65536,
+    false,
+    false,
+    RenderType.CompositeState.builder()
+    .setShaderState(RenderStateShard.POSITION_COLOR_SHADER)
+    .setTransparencyState(RenderStateShard.TRANSLUCENT_TRANSPARENCY)
+    .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+    .setWriteMaskState(RenderStateShard.COLOR_WRITE)
+    .setCullState(RenderStateShard.NO_CULL)
+    .createCompositeState(false)
+  );
+
+  public static final RenderType ASTRAL_SOLID = RenderType.create(
+    "astral_solid",
+    DefaultVertexFormat.POSITION_COLOR,
+    VertexFormat.Mode.QUADS,
+    65536,
+    false,
+    false,
+    RenderType.CompositeState.builder()
+    .setShaderState(RenderStateShard.POSITION_COLOR_SHADER)
+    .setDepthTestState(RenderStateShard.LEQUAL_DEPTH_TEST)
+    .setWriteMaskState(RenderStateShard.COLOR_DEPTH_WRITE)
+    .setCullState(RenderStateShard.CULL)
+    .createCompositeState(false)
+  );
+
+
   public static void drawRectangle(VertexConsumer consumer, Matrix4f matrix, float width, float height, int hexColor) {
     float halfW = width / 2.0f;
     float halfH = height / 2.0f;

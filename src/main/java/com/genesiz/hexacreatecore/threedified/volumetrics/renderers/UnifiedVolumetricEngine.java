@@ -1509,6 +1509,32 @@ public final class UnifiedVolumetricEngine {
     VolumetricDictionary dictionary,
     boolean autoFlush
   ) {
+    renderLightPillarVolume(
+      ps, bufferSource, RawGeometry.DIALOGUE_SOLID,
+      centerX, baseY, centerZ,
+      halfWidth, pillarHeight, shellCount, heightSlices,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  private static float[] pillarPx = new float[256];
+  private static float[] pillarPy = new float[256];
+  private static float[] pillarPz = new float[256];
+  private static int[] pillarCol = new int[256];
+
+  public static void renderLightPillarVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    net.minecraft.client.renderer.RenderType renderType,
+    float centerX, float baseY, float centerZ,
+    float halfWidth,
+    float pillarHeight,
+    int shellCount,
+    int heightSlices,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
     ps.pushPose();
     ps.translate(centerX, baseY, centerZ);
     Matrix4f m = ps.last().pose();
@@ -1522,44 +1548,39 @@ public final class UnifiedVolumetricEngine {
       RenderSystem.depthMask(false);
     }
 
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
-    int shells = Math.max(4, shellCount + 1);
-    int slices = Math.max(8, heightSlices + 2);
-    int segs = 14;
+    VertexConsumer vc = bufferSource.getBuffer(renderType);
+    int shells = Math.max(3, shellCount + 1);
+    int slices = Math.max(4, heightSlices);
+    int segs = 8;
     int stride = segs + 1;
-
-    float[] cosA = new float[stride];
-    float[] sinA = new float[stride];
-    for (int ia = 0; ia <= segs; ia++) {
-      float a = (ia * Mth.TWO_PI) / segs;
-      cosA[ia] = Mth.cos(a);
-      sinA[ia] = Mth.sin(a);
+    int needed = (slices + 1) * stride;
+    if (pillarPx.length < needed) {
+      pillarPx = new float[needed];
+      pillarPy = new float[needed];
+      pillarPz = new float[needed];
+      pillarCol = new int[needed];
     }
 
-    float[] px = new float[(slices + 1) * stride];
-    float[] py = new float[(slices + 1) * stride];
-    float[] pz = new float[(slices + 1) * stride];
-    int[] col = new int[(slices + 1) * stride];
+    float[] cosA = { 1.0f, 0.70710677f, 0.0f, -0.70710677f, -1.0f, -0.70710677f, 0.0f, 0.70710677f, 1.0f };
+    float[] sinA = { 0.0f, 0.70710677f, 1.0f, 0.70710677f, 0.0f, -0.70710677f, -1.0f, -0.70710677f, 0.0f };
 
-    // Nested lighter-flame shells: inner hot core (s=0) -> mid plasma -> outer dissipated glow (s=shells-1)
     for (int s = 0; s < shells; s++) {
       float shellT = (float) s / (shells - 1);
       if (shellT >= 0.99f) continue;
 
-      float shellRadiusScale = 0.34f + 0.88f * shellT;
-      float shellHeightScale = 0.62f + 0.44f * shellT;
+      float shellRadiusScale = 0.36f + 0.86f * shellT;
+      float shellHeightScale = 0.64f + 0.42f * shellT;
       float h = pillarHeight * shellHeightScale;
 
       for (int iy = 0; iy <= slices; iy++) {
         float v = (float) iy / slices;
         float y = v * h;
 
-        // Lighter-flame teardrop profile: fuller bulb near base, tapering smoothly to a soft tip
         float baseBulb = Mth.sin(Mth.clamp(v * 1.15f, 0.05f, 1.0f) * Mth.HALF_PI);
-        float tipTaper = (float) Math.pow(Math.max(0.0f, 1.0f - v), 0.62D);
+        float invV = Math.max(0.0f, 1.0f - v);
+        float tipTaper = invV * Mth.sqrt(invV);
         float profileR = halfWidth * shellRadiusScale * (0.42f + 0.68f * baseBulb) * (0.12f + 0.88f * tipTaper);
 
-        // Gentle upward-licking flame sway
         float lick = v * v * 0.024f * (0.4f + 0.6f * shellT);
         float swayX = Mth.sin(timeSeconds * 4.4f - v * 5.2f) * lick;
         float swayZ = Mth.cos(timeSeconds * 3.7f - v * 4.8f) * lick;
@@ -1572,18 +1593,17 @@ public final class UnifiedVolumetricEngine {
           float r = profileR * ripple;
 
           int idx = row + ia;
-          px[idx] = swayX + nx * r;
-          py[idx] = y;
-          pz[idx] = swayZ + nz * r;
+          pillarPx[idx] = swayX + nx * r;
+          pillarPy[idx] = y;
+          pillarPz[idx] = swayZ + nz * r;
 
-          // Grazing-angle silhouette feathering (ndotv) so no hard vertical side edges ever show
           float ndotv = Math.abs(nx * viewDir.x + nz * viewDir.z);
           float edgeSoft = Mth.clamp((ndotv - 0.12f) * 1.65f, 0.0f, 1.0f);
           edgeSoft = edgeSoft * (0.65f + 0.35f * edgeSoft);
 
           int sampled = dictionary.sampleShellArgb(nx, v, nz, shellT, timeSeconds);
           int a = Math.round(((sampled >>> 24) & 0xFF) * edgeSoft);
-          col[idx] = (sampled & 0x00FFFFFF) | (a << 24);
+          pillarCol[idx] = (sampled & 0x00FFFFFF) | (a << 24);
         }
       }
 
@@ -1593,20 +1613,20 @@ public final class UnifiedVolumetricEngine {
         for (int ia = 0; ia < segs; ia++) {
           int i00 = r0 + ia, i10 = i00 + 1;
           int i01 = r1 + ia, i11 = i01 + 1;
-          int c00 = col[i00], c10 = col[i10], c11 = col[i11], c01 = col[i01];
+          int c00 = pillarCol[i00], c10 = pillarCol[i10], c11 = pillarCol[i11], c01 = pillarCol[i01];
           if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
 
-          RawGeometry.vertex(vc, m, px[i00], py[i00], pz[i00], c00);
-          RawGeometry.vertex(vc, m, px[i10], py[i10], pz[i10], c10);
-          RawGeometry.vertex(vc, m, px[i11], py[i11], pz[i11], c11);
-          RawGeometry.vertex(vc, m, px[i01], py[i01], pz[i01], c01);
+          RawGeometry.vertex(vc, m, pillarPx[i00], pillarPy[i00], pillarPz[i00], c00);
+          RawGeometry.vertex(vc, m, pillarPx[i10], pillarPy[i10], pillarPz[i10], c10);
+          RawGeometry.vertex(vc, m, pillarPx[i11], pillarPy[i11], pillarPz[i11], c11);
+          RawGeometry.vertex(vc, m, pillarPx[i01], pillarPy[i01], pillarPz[i01], c01);
         }
       }
     }
 
     if (autoFlush) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+        bs.endBatch(renderType);
       }
       RenderSystem.depthMask(true);
       RenderSystem.enableCull();
@@ -1638,6 +1658,30 @@ public final class UnifiedVolumetricEngine {
     VolumetricDictionary dictionary,
     boolean autoFlush
   ) {
+    renderSpiralGalaxyVolume(
+      ps, bufferSource, RawGeometry.DIALOGUE_SOLID,
+      centerX, centerY, centerZ,
+      radiusX, radiusZ, diskThickness,
+      angularSegments, radialRings, shellCount,
+      maxStarGrains, timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public static void renderSpiralGalaxyVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    net.minecraft.client.renderer.RenderType renderType,
+    float centerX, float centerY, float centerZ,
+    float radiusX, float radiusZ,
+    float diskThickness,
+    int angularSegments,
+    int radialRings,
+    int shellCount,
+    int maxStarGrains,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
     ps.pushPose();
     ps.translate(centerX, centerY, centerZ);
     Matrix4f m = ps.last().pose();
@@ -1651,7 +1695,7 @@ public final class UnifiedVolumetricEngine {
       RenderSystem.depthMask(false);
     }
 
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    VertexConsumer vc = bufferSource.getBuffer(renderType);
     int segs = Math.max(64, angularSegments);
     int rings = Math.max(12, radialRings);
     int shells = Math.max(3, shellCount);
@@ -1774,7 +1818,7 @@ public final class UnifiedVolumetricEngine {
 
     if (autoFlush) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+        bs.endBatch(renderType);
       }
       RenderSystem.depthMask(true);
       RenderSystem.enableCull();
@@ -1889,6 +1933,26 @@ public final class UnifiedVolumetricEngine {
     VolumetricDictionary dictionary,
     boolean autoFlush
   ) {
+    renderSixBranchStarVolume(
+      ps, bufferSource, RawGeometry.DIALOGUE_SOLID,
+      centerX, centerY, centerZ,
+      branchLength, baseRadius, shellCount,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public static void renderSixBranchStarVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    net.minecraft.client.renderer.RenderType renderType,
+    float centerX, float centerY, float centerZ,
+    float branchLength,
+    float baseRadius,
+    int shellCount,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
     ps.pushPose();
     ps.translate(centerX, centerY, centerZ);
     Matrix4f m = ps.last().pose();
@@ -1902,12 +1966,12 @@ public final class UnifiedVolumetricEngine {
       RenderSystem.depthMask(false);
     }
 
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    VertexConsumer vc = bufferSource.getBuffer(renderType);
     emitSixBranchStarVolume(vc, m, viewDir, 0.0f, 0.0f, 0.0f, branchLength, baseRadius, shellCount, 8, timeSeconds, dictionary);
 
     if (autoFlush) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+        bs.endBatch(renderType);
       }
       RenderSystem.depthMask(true);
       RenderSystem.enableCull();
@@ -2029,6 +2093,27 @@ public final class UnifiedVolumetricEngine {
     VolumetricDictionary dictionary,
     boolean autoFlush
   ) {
+    renderConstellationRayVolume(
+      ps, bufferSource, RawGeometry.DIALOGUE_SOLID,
+      x0, y0, z0, x1, y1, z1,
+      radius, shellCount, lengthSlices,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public static void renderConstellationRayVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    net.minecraft.client.renderer.RenderType renderType,
+    float x0, float y0, float z0,
+    float x1, float y1, float z1,
+    float radius,
+    int shellCount,
+    int lengthSlices,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
     float dx = x1 - x0;
     float dy = y1 - y0;
     float dz = z1 - z0;
@@ -2073,7 +2158,7 @@ public final class UnifiedVolumetricEngine {
       RenderSystem.depthMask(false);
     }
 
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    VertexConsumer vc = bufferSource.getBuffer(renderType);
     int shells = Math.max(3, shellCount);
     int slices = Math.max(4, lengthSlices);
     int segs = 12;
@@ -2128,7 +2213,7 @@ public final class UnifiedVolumetricEngine {
 
     if (autoFlush) {
       if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
-        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+        bs.endBatch(renderType);
       }
       RenderSystem.depthMask(true);
       RenderSystem.enableCull();

@@ -109,13 +109,21 @@ java.toolchain.languageVersion = JavaLanguageVersion.of(21)
     runs {
       client {
         client()
-          systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        def cleanMcJar = new File(gradle.gradleUserHomeDir, "caches/neoformruntime/artifacts/minecraft_${minecraft_version}_client.jar")
+        if (cleanMcJar.exists()) {
+          systemProperty 'connector.clean.path', cleanMcJar.absolutePath
+        }
       }
 
       server {
         server()
-          programArgument '--nogui'
-          systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        programArgument '--nogui'
+        systemProperty 'neoforge.enabledGameTestNamespaces', project.mod_id
+        def cleanMcServerJar = new File(gradle.gradleUserHomeDir, "caches/neoformruntime/artifacts/minecraft_${minecraft_version}_server.jar")
+        if (cleanMcServerJar.exists()) {
+          systemProperty 'connector.clean.path', cleanMcServerJar.absolutePath
+        }
       }
 
       gameTestServer {
@@ -194,12 +202,14 @@ dependencies {
     implementation("libs:supplementaries-1.21.1-4.1.4-neoforge")
     implementation("libs:sodium-neoforge-0.8.13+mc1.21.1")
     implementation("libs:connector-2.0.0-beta.17+1.21.1-full")
+    implementation("libs:ConnectorExtras-1.12.1+1.21.1")
     implementation("libs:forgified-fabric-api-0.116.15+2.3.5+1.21.1")
     localRuntime("libs:bookshelf-neoforge-1.21.1-21.1.81")
     localRuntime("libs:prickle-neoforge-1.21.1-21.1.11")
     implementation("libs:hexcasting-neoforge-$minecraft_version:$hexcasting_version")
     implementation("libs:paucal:$paucal_version+$minecraft_version-neoforge")
     implementation("libs:moreiotas-${moreiotas_version}-${minecraft_version}-devel-pre-${moreiotas_pre_num}")
+    compileOnly("libs:spyglass_astronomy-1.0.13-mc1.21+")
     implementation("com.samsthenerd.inline:inline-neoforge:$minecraft_version-$inline_version")
     implementation("dev.architectury:architectury-neoforge:$architectury_api_version")
     implementation("io.wispforest:accessories-neoforge:$accessories_version+$minecraft_version")
