@@ -46,7 +46,6 @@ import java.util.Map;
 
 public final class LeafPatchSwayHook {
 
-  private static final ThreadLocal<Long> THREAD_WORLD_POS = ThreadLocal.withInitial(() -> Long.MIN_VALUE);
   private static final Map<BlockState, TextureAtlasSprite> SPRITE_CACHE = new IdentityHashMap<>(64);
   private static final Vector3f FLUID_SAMPLE = new Vector3f();
   private static final Matrix4f VBO_MODEL_VIEW = new Matrix4f();
@@ -97,28 +96,17 @@ public final class LeafPatchSwayHook {
   private LeafPatchSwayHook() {}
 
   public static void recordThreadBlockPos(int x, int y, int z) {
-    if ((x & ~15) == 0 && (y & ~15) == 0 && (z & ~15) == 0) {
-      long prev = THREAD_WORLD_POS.get();
-      if (prev != Long.MIN_VALUE) {
-        int px = BlockPos.getX(prev);
-        int py = BlockPos.getY(prev);
-        int pz = BlockPos.getZ(prev);
-        if ((px & 15) == x && (py & 15) == y && (pz & 15) == z) {
-          return;
-        }
-      }
-    }
-    THREAD_WORLD_POS.set(BlockPos.asLong(x, y, z));
+    com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.record(x, y, z);
   }
 
   public static long getThreadMeshPos() {
-    return THREAD_WORLD_POS.get();
+    return com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.get();
   }
 
   public static boolean isCurrentThreadLeafSuppressed() {
     LongSet set = suppressedLeafBlocks;
     if (set.isEmpty()) return false;
-    long packed = THREAD_WORLD_POS.get();
+    long packed = com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.get();
     return packed != Long.MIN_VALUE && set.contains(packed);
   }
 

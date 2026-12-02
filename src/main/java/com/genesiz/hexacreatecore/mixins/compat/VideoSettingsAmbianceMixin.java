@@ -1,5 +1,6 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
+import com.genesiz.hexacreatecore.compat.ExternalPerfConfigTuner;
 import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceClientSettings;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.screens.Screen;
@@ -45,7 +46,14 @@ public abstract class VideoSettingsAmbianceMixin extends OptionsSubScreen {
         AmbianceClientSettings.createFootprintOption(),
         AmbianceClientSettings.createMaxParticlesOption()
       );
+      this.list.addSmall(
+        ExternalPerfConfigTuner.createAutoTuneOption(),
+        ExternalPerfConfigTuner.createCosmicEntropyOption()
+      );
+      this.list.addSmall(
+        ExternalPerfConfigTuner.createC2meThreadsOption(),
+        ExternalPerfConfigTuner.createSableRangeOption()
+      );
     }
   }
 }
-

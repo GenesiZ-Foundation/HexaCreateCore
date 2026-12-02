@@ -58,7 +58,6 @@ public final class WaterTideSurfaceHook {
   private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet(64);
   private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap DELAYED_DIRTY_SECTIONS =
     new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(64);
-  private static final ThreadLocal<Long> THREAD_WORLD_POS = ThreadLocal.withInitial(() -> Long.MIN_VALUE);
   private static final java.util.concurrent.ConcurrentHashMap<Long, Long> SECTION_MESH_STATUS =
     new java.util.concurrent.ConcurrentHashMap<>(128);
 
@@ -93,18 +92,7 @@ public final class WaterTideSurfaceHook {
   }
 
   public static void recordThreadBlockPos(int x, int y, int z) {
-    if ((x & ~15) == 0 && (y & ~15) == 0 && (z & ~15) == 0) {
-      long prev = THREAD_WORLD_POS.get();
-      if (prev != Long.MIN_VALUE) {
-        int px = BlockPos.getX(prev);
-        int py = BlockPos.getY(prev);
-        int pz = BlockPos.getZ(prev);
-        if ((px & 15) == x && (py & 15) == y && (pz & 15) == z) {
-          return;
-        }
-      }
-    }
-    THREAD_WORLD_POS.set(BlockPos.asLong(x, y, z));
+    com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.record(x, y, z);
   }
 
   public static boolean hasActiveRenderedSections() {
@@ -125,12 +113,12 @@ public final class WaterTideSurfaceHook {
   }
 
   public static boolean isCurrentThreadWaterSuppressed() {
-    long pos = THREAD_WORLD_POS.get();
+    long pos = com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.get();
     return pos != Long.MIN_VALUE && suppressedWaterBlocks.contains(pos);
   }
 
   public static boolean checkAndNotifyThreadWaterSuppressed() {
-    long pos = THREAD_WORLD_POS.get();
+    long pos = com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker.get();
     if (pos == Long.MIN_VALUE) return false;
     boolean suppressed = suppressedWaterBlocks.contains(pos);
 

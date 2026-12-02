@@ -1,7 +1,6 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
-import com.genesiz.hexacreatecore.threedified.shaders.hooks.WaterTideSurfaceHook;
-import com.genesiz.hexacreatecore.threedified.threedishapes_hooks.LeafPatchSwayHook;
+import com.genesiz.hexacreatecore.threedified.ambiance.MeshThreadPosTracker;
 import net.minecraft.core.BlockPos;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -16,8 +15,7 @@ public abstract class MutableBlockPosMixin {
     at = @At("HEAD")
   )
   private void hexacreatecore$trackMeshingPos(int x, int y, int z, CallbackInfoReturnable<BlockPos.MutableBlockPos> cir) {
-    LeafPatchSwayHook.recordThreadBlockPos(x, y, z);
-    WaterTideSurfaceHook.recordThreadBlockPos(x, y, z);
+    MeshThreadPosTracker.record(x, y, z);
   }
 }
 

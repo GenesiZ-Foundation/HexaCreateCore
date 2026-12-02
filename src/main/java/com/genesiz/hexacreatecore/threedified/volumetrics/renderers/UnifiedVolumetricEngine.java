@@ -1999,52 +1999,67 @@ public final class UnifiedVolumetricEngine {
     int shellCount, int radialSegs,
     float timeSeconds, VolumetricDictionary dictionary
   ) {
-    int shells = Math.max(1, shellCount);
-    boolean compactArms = (0.18f > branchLength);
+    int shells = Math.max(2, shellCount);
 
-    float ax = Math.abs(viewDir.x);
-    float ay = Math.abs(viewDir.y);
-    float az = Math.abs(viewDir.z);
-    float softX = 0.55f + 0.45f * Mth.clamp((ax - 0.15f) * 1.4f, 0.0f, 1.0f);
-    float softY = 0.55f + 0.45f * Mth.clamp((ay - 0.15f) * 1.4f, 0.0f, 1.0f);
-    float softZ = 0.55f + 0.45f * Mth.clamp((az - 0.15f) * 1.4f, 0.0f, 1.0f);
+    float softX = Mth.clamp((Math.abs(viewDir.x) - 0.12f) * 1.45f, 0.0f, 1.0f);
+    float softY = Mth.clamp((Math.abs(viewDir.y) - 0.12f) * 1.45f, 0.0f, 1.0f);
+    float softZ = Mth.clamp((Math.abs(viewDir.z) - 0.12f) * 1.45f, 0.0f, 1.0f);
 
     for (int s = 0; shells > s; s++) {
-      float shellT = (shells == 1) ? 0.0f : ((float) s / (shells - 1));
-      if (shells > 1 && shellT >= 0.99f) continue;
+      float shellT = (float) s / (shells - 1);
+      if (shellT >= 0.99f) continue;
 
-      boolean soften = (shellT > 0.01f);
-      float fX = soften ? softX : 1.0f;
-      float fY = soften ? softY : 1.0f;
-      float fZ = soften ? softZ : 1.0f;
+      boolean softenOuter = (shellT > 0.01f);
+      float fX = softenOuter ? softX : 1.0f;
+      float fY = softenOuter ? softY : 1.0f;
+      float fZ = softenOuter ? softZ : 1.0f;
 
       float pad = shellT * baseRadius * 0.28f;
       float len = branchLength * (0.86f + 0.22f * shellT);
       float wCore = baseRadius * 0.52f + pad;
-      float wMid = baseRadius * 0.32f + pad * 0.78f;
-      float wTip = baseRadius * 0.14f + pad * 0.55f;
+      float wStep1 = baseRadius * 0.40f + pad * 0.85f;
+      float wStep2 = baseRadius * 0.25f + pad * 0.70f;
+      float wTip = baseRadius * 0.13f + pad * 0.55f;
 
       int cCore = dictionary.sampleShellArgb(0.0f, 0.0f, 0.0f, shellT, timeSeconds);
-      int cTip = dictionary.sampleShellArgb(0.85f, 0.0f, 0.0f, shellT, timeSeconds);
-      float dTip = Math.max(wCore + 0.004f, len);
+      int cStep1 = dictionary.sampleShellArgb(0.32f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cStep2 = dictionary.sampleShellArgb(0.64f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cTip = dictionary.sampleShellArgb(0.92f, 0.0f, 0.0f, shellT, timeSeconds);
 
-      // 1) Central Voxel Core Cube
+      // 1) Compact Central Voxel Core Cube
       emitVoxelStarBoxFast(vc, m, cx, cy, cz, wCore, wCore, wCore, cCore, fX, fY, fZ);
 
-      // 2) 3 Orthogonal Full-Length Tip Beams (replaces 6 outer arm segments)
-      emitVoxelStarBoxFast(vc, m, cx, cy, cz, dTip, wTip, wTip, cTip, fX, fY, fZ);
-      emitVoxelStarBoxFast(vc, m, cx, cy, cz, wTip, dTip, wTip, cTip, fX, fY, fZ);
-      emitVoxelStarBoxFast(vc, m, cx, cy, cz, wTip, wTip, dTip, cTip, fX, fY, fZ);
+      // 2) 6 Prominent Stepped Orthogonal Cubic Arms (+X, -X, +Y, -Y, +Z, -Z)
+      float d1Start = wCore;
+      float d1End = Math.max(d1Start + 0.004f, len * 0.44f);
+      float d2End = Math.max(d1End + 0.004f, len * 0.74f);
+      float d3End = Math.max(d2End + 0.004f, len);
 
-      // 3) 3 Stepped Mid-Collar Beams on larger hero stars (7 boxes total instead of 19)
-      if (!compactArms) {
-        int cMid = dictionary.sampleShellArgb(0.45f, 0.0f, 0.0f, shellT, timeSeconds);
-        float dMid = Math.max(wCore + 0.004f, len * 0.62f);
-        emitVoxelStarBoxFast(vc, m, cx, cy, cz, dMid, wMid, wMid, cMid, fX, fY, fZ);
-        emitVoxelStarBoxFast(vc, m, cx, cy, cz, wMid, dMid, wMid, cMid, fX, fY, fZ);
-        emitVoxelStarBoxFast(vc, m, cx, cy, cz, wMid, wMid, dMid, cMid, fX, fY, fZ);
+      for (int b = 0; 6 > b; b++) {
+        float dx = STAR_DIR_X[b];
+        float dy = STAR_DIR_Y[b];
+        float dz = STAR_DIR_Z[b];
+
+        emitVoxelArmSegmentFast(vc, m, cx, cy, cz, dx, dy, dz, d1Start, d1End, wStep1, cStep1, fX, fY, fZ);
+        emitVoxelArmSegmentFast(vc, m, cx, cy, cz, dx, dy, dz, d1End, d2End, wStep2, cStep2, fX, fY, fZ);
+        emitVoxelArmSegmentFast(vc, m, cx, cy, cz, dx, dy, dz, d2End, d3End, wTip, cTip, fX, fY, fZ);
       }
     }
+  }
+
+  private static void emitVoxelArmSegmentFast(
+    VertexConsumer vc, Matrix4f m,
+    float cx, float cy, float cz,
+    float dx, float dy, float dz,
+    float dStart, float dEnd, float halfCross,
+    int col, float fX, float fY, float fZ
+  ) {
+    float mid = (dStart + dEnd) * 0.5f;
+    float halfAlong = (dEnd - dStart) * 0.5f;
+    float hx = (dx != 0.0f) ? halfAlong : halfCross;
+    float hy = (dy != 0.0f) ? halfAlong : halfCross;
+    float hz = (dz != 0.0f) ? halfAlong : halfCross;
+    emitVoxelStarBoxFast(vc, m, cx + dx * mid, cy + dy * mid, cz + dz * mid, hx, hy, hz, col, fX, fY, fZ);
   }
 
   private static void emitVoxelStarBoxFast(

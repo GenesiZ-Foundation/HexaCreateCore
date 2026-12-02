@@ -1,6 +1,7 @@
 {
   
   "creativetab.hexacreatecore.mod_items": "HexaCreate",
+  "options.hexacreatecore.auto_tune_external": "Auto-Tune External Mods",
 
   "entity.hexacreatecore.cursed_blacksmith": "Cursed Blacksmith",
 
@@ -21,7 +22,7 @@
   "key.hexacreatecore.difficulty_menu": "Open Difficulty Menu",
   "key.hexacreatecore.parry": "Parry",
   "key.hexacreatecore.unleash_riposte": "Unleash Riposte",
-    "key.hexacreatecore.mirror_hologram": "Mirror Hologram",
+  "key.hexacreatecore.mirror_hologram": "Mirror Hologram",
   "key.hexacreatecore.open_draft_palette": "Open Hologram Palette",
   "key.hexacreatecore.rotate_hologram": "Rotate Hologram"
 }

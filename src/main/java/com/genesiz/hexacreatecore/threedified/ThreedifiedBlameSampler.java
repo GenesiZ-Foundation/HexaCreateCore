@@ -1,13 +1,16 @@
 package com.genesiz.hexacreatecore.threedified;
 
-import com.genesiz.hexacreatecore.HexaCreateCore;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.packs.repository.Pack;
 import net.neoforged.fml.ModList;
 import net.neoforged.neoforgespi.language.IModInfo;
+import net.neoforged.neoforge.server.ServerLifecycleHooks;
 
 import java.io.File;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -22,6 +25,19 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class ThreedifiedBlameSampler {
+
+  public enum TargetSide {
+    CLIENT("Client", "ms/frame"),
+    SERVER("Server", "ms/tick");
+
+    public final String label;
+    public final String unit;
+
+    TargetSide(String label, String unit) {
+      this.label = label;
+      this.unit = unit;
+    }
+  }
 
   public record HotspotDetail(String target, int hits, double sharePct, double estMs) {}
 
@@ -46,8 +62,14 @@ public final class ThreedifiedBlameSampler {
     "com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler"
   );
 
+  private static final Set<String> GPU_SYNC_METHODS = Set.of(
+    "nglfwSwapBuffers", "glfwSwapBuffers", "glFinish", "glFlush",
+    "nglClientWaitSync", "nglWaitSync"
+  );
+
   private static final Set<String> IDLE_METHODS = Set.of(
-    "nglfwSwapBuffers", "glfwSwapBuffers", "glFinish", "park", "wait", "sleep"
+    "park", "parkNanos", "parkUntil", "wait", "sleep",
+    "epollWait", "select", "poll"
   );
 
   private static final Map<String, String> CLASS_TO_SOURCE = new ConcurrentHashMap<>(2048);
@@ -57,12 +79,15 @@ public final class ThreedifiedBlameSampler {
 
   private static volatile long startNs = 0L;
   private static volatile float phaseProgress = 0.0f;
+  private static volatile TargetSide activeSide = TargetSide.CLIENT;
   private static volatile List<BlameEntry> results = List.of();
   private static volatile int selectedIndex = -1;
 
   private ThreedifiedBlameSampler() {}
 
   public static boolean isRunning() { return RUNNING.get(); }
+
+  public static TargetSide getActiveSide() { return activeSide; }
 
   public static float getProgress() {
     if (!RUNNING.get()) return results.isEmpty() ? 0.0f : 1.0f;
@@ -101,10 +126,68 @@ public final class ThreedifiedBlameSampler {
     }
   }
 
+  private static String activeGcName = "GC";
+
+  private static long totalGcTimeMs() {
+    long total = 0L;
+    for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+      String name = gc.getName();
+      if (name != null && name.contains("Cycles")) {
+        continue;
+      }
+      if (name != null && !name.isBlank()) {
+        activeGcName = name;
+      }
+      long t = gc.getCollectionTime();
+      if (t > 0L) total += t;
+    }
+    return total;
+  }
+
+  private static long getThreadAllocatedBytes(long threadId) {
+    try {
+      java.lang.management.ThreadMXBean bean = ManagementFactory.getThreadMXBean();
+      if (bean instanceof com.sun.management.ThreadMXBean sunBean && sunBean.isThreadAllocatedMemorySupported()) {
+        long bytes = sunBean.getThreadAllocatedBytes(threadId);
+        return Math.max(0L, bytes);
+      }
+    } catch (Throwable ignored) {}
+    return -1L;
+  }
+
   public static boolean startBlame() {
+    return startBlame(TargetSide.CLIENT);
+  }
+
+  public static boolean startBlame(TargetSide side) {
+    Minecraft mc = Minecraft.getInstance();
+    MinecraftServer server = null;
+    Thread targetThread;
+
+    if (side == TargetSide.SERVER) {
+      if (mc != null && mc.getSingleplayerServer() != null) {
+        server = mc.getSingleplayerServer();
+      } else {
+        server = ServerLifecycleHooks.getCurrentServer();
+      }
+      if (server == null || server.getRunningThread() == null) {
+        if (mc != null && mc.player != null) {
+          mc.player.sendSystemMessage(Component.literal(
+            "§b[Threedified] §cNo local/integrated server thread found (multiplayer remote server)."
+          ));
+        }
+        return false;
+      }
+      targetThread = server.getRunningThread();
+    } else {
+      targetThread = Thread.currentThread();
+    }
+
     if (!RUNNING.compareAndSet(false, true)) {
       return false;
     }
+
+    activeSide = side;
     ThreedifiedProfiler.setVisible(true);
     selectedIndex = -1;
     startNs = System.nanoTime();
@@ -112,38 +195,59 @@ public final class ThreedifiedBlameSampler {
     synchronized (LOG_LINES) {
       LOG_LINES.clear();
     }
-    pushLog("Initializing Render-thread profiler...");
+    pushLog("Initializing " + side.label + "-thread profiler...");
 
     if (MODID_TO_NAME.isEmpty() && ModList.get() != null) {
       for (IModInfo info : ModList.get().getMods()) {
         String id = info.getModId();
         String name = info.getDisplayName();
-        if (id != null && !id.isEmpty()) {
-          MODID_TO_NAME.put(id, (name != null && !name.isBlank()) ? name : id);
-        }
+        if (id == null || id.isEmpty()) continue;
+        String label = (name != null && !name.isBlank()) ? name : id;
+
+        try {
+          var modFile = info.getOwningFile().getFile();
+          var parentFile = modFile.getDiscoveryAttributes().parent();
+          if (parentFile != null && !parentFile.getModInfos().isEmpty()) {
+            IModInfo parentInfo = parentFile.getModInfos().get(0);
+            String parentName = parentInfo.getDisplayName();
+            if (parentName == null || parentName.isBlank()) {
+              parentName = parentInfo.getModId();
+            }
+            if (parentName != null && !parentName.equalsIgnoreCase(label)) {
+              label = label + " (via " + parentName + ")";
+            }
+          }
+        } catch (Throwable ignored) {}
+
+        MODID_TO_NAME.put(id, label);
       }
     }
     pushLog("Indexed " + MODID_TO_NAME.size() + " loaded mods.");
 
-    Minecraft mc = Minecraft.getInstance();
-    Thread renderThread = Thread.currentThread();
     List<String> selectedPackIds = new ArrayList<>();
     Map<String, String> packTitles = new HashMap<>();
-    if (mc != null && mc.getResourcePackRepository() != null) {
+    final Path resourcePackDir = (side == TargetSide.CLIENT && mc != null)
+      ? mc.gameDirectory.toPath().resolve("resourcepacks")
+      : null;
+
+    if (side == TargetSide.CLIENT && mc != null && mc.getResourcePackRepository() != null) {
       for (Pack pack : mc.getResourcePackRepository().getSelectedPacks()) {
         String id = pack.getId();
         if ("vanilla".equals(id) || "mod_resources".equals(id) || id.startsWith("mod/")) continue;
         selectedPackIds.add(id);
         packTitles.put(id, pack.getTitle().getString());
       }
+      pushLog("Queued " + selectedPackIds.size() + " active resource packs.");
+    } else {
+      pushLog("Targeting Server tick & entity/block-entity loop.");
     }
-    pushLog("Queued " + selectedPackIds.size() + " active resource packs.");
-    Path resourcePackDir = (mc != null) ? mc.gameDirectory.toPath().resolve("resourcepacks") : null;
 
+    final MinecraftServer targetServer = server;
     Thread worker = new Thread(
-      () -> runSamplingLoop(renderThread, selectedPackIds, packTitles, resourcePackDir),
-      "3Dified-BlameSampler"
+      () -> runSamplingLoop(side, targetThread, targetServer, selectedPackIds, packTitles, resourcePackDir),
+      "3Dified-BlameSampler-" + side.label
     );
+
     worker.setDaemon(true);
     worker.start();
     return true;
@@ -179,18 +283,28 @@ public final class ThreedifiedBlameSampler {
     return weights;
   }
 
+
   private static void runSamplingLoop(
-    Thread renderThread,
+    TargetSide side,
+    Thread targetThread,
+    MinecraftServer server,
     List<String> selectedPackIds,
     Map<String, String> packTitles,
     Path resourcePackDir
   ) {
     List<StackTraceElement[]> rawStacks = new ArrayList<>(400);
+    List<Long> rawAllocDeltas = new ArrayList<>(400);
     long endNs = startNs + DURATION_NS;
     int lastLoggedSec = -1;
+    long gcStartMs = totalGcTimeMs();
+    int gpuSyncHits = 0;
+    Map<String, Integer> gpuHotspots = new HashMap<>(8);
+
+    long targetThreadId = targetThread.threadId();
+    long prevAllocBytes = getThreadAllocatedBytes(targetThreadId);
 
     try {
-      pushLog("Sampling Render thread stack traces...");
+      pushLog("Sampling " + side.label + " thread stack traces...");
       while (true) {
         long now = System.nanoTime();
         if (now >= endNs) break;
@@ -200,42 +314,111 @@ public final class ThreedifiedBlameSampler {
         int sec = (int) ((now - startNs) / 1_000_000_000L);
         if (sec != lastLoggedSec && sec > 0) {
           lastLoggedSec = sec;
-          pushLog("Captured " + rawStacks.size() + " active frame samples (" + sec + "s)...");
+          pushLog("Captured " + rawStacks.size() + " active " + side.label.toLowerCase() + " samples (" + sec + "s)...");
         }
 
-        StackTraceElement[] stack = renderThread.getStackTrace();
-        if (stack.length > 0 && !IDLE_METHODS.contains(stack[0].getMethodName())) {
-          rawStacks.add(stack);
+        long curAllocBytes = getThreadAllocatedBytes(targetThreadId);
+        long deltaBytes = (prevAllocBytes >= 0L && curAllocBytes >= prevAllocBytes)
+          ? (curAllocBytes - prevAllocBytes) : 0L;
+        prevAllocBytes = curAllocBytes;
+
+        StackTraceElement[] stack = targetThread.getStackTrace();
+        if (stack.length > 0) {
+          String topMethod = stack[0].getMethodName();
+          if (GPU_SYNC_METHODS.contains(topMethod)) {
+            gpuSyncHits++;
+            gpuHotspots.merge("OpenGL/Vulkan Sync (" + topMethod + ")", 1, Integer::sum);
+          } else if (!IDLE_METHODS.contains(topMethod)) {
+            rawStacks.add(stack);
+            rawAllocDeltas.add(deltaBytes);
+          }
         }
         Thread.sleep(SAMPLE_INTERVAL_MS);
       }
 
+      long gcElapsedMs = Math.max(0L, totalGcTimeMs() - gcStartMs);
+      double elapsedSec = Math.max(1.0, (System.nanoTime() - startNs) / 1_000_000_000.0);
       phaseProgress = 0.91f;
-      pushLog("Attributing " + rawStacks.size() + " samples to mod namespaces...");
+      pushLog("Attributing " + rawStacks.size() + " samples (STW GC: " + gcElapsedMs + "ms)...");
       Map<String, Integer> modHits = new HashMap<>(128);
+      Map<String, Long> modAllocBytes = new HashMap<>(128);
       Map<String, Map<String, Integer>> modHotspots = new HashMap<>(128);
 
-      for (StackTraceElement[] stack : rawStacks) {
-        for (int i = 0; i < stack.length; i++) {
+      for (int idx = 0; rawStacks.size() > idx; idx++) {
+        StackTraceElement[] stack = rawStacks.get(idx);
+        long allocDelta = rawAllocDeltas.get(idx);
+        String matchedMod = null;
+        String matchedSpot = null;
+        String vanillaFallbackSpot = null;
+
+        for (int i = 0; stack.length > i; i++) {
           StackTraceElement frame = stack[i];
           String resolved = resolveClassToMod(frame);
           if (resolved != null) {
-            modHits.merge(resolved, 1, Integer::sum);
+            matchedMod = resolved;
             String fullCls = frame.getClassName();
             int dot = fullCls.lastIndexOf('.');
             String shortCls = (dot >= 0) ? fullCls.substring(dot + 1) : fullCls;
-            String spot = shortCls + "." + frame.getMethodName() + "()";
-            modHotspots.computeIfAbsent(resolved, k -> new HashMap<>()).merge(spot, 1, Integer::sum);
+            matchedSpot = shortCls + "." + frame.getMethodName() + "()";
             break;
           }
+          if (vanillaFallbackSpot == null) {
+            String fullCls = frame.getClassName();
+            if (fullCls.startsWith("net.minecraft.") || fullCls.startsWith("org.lwjgl.") || fullCls.startsWith("com.mojang.blaze3d.")) {
+              int dot = fullCls.lastIndexOf('.');
+              String shortCls = (dot >= 0) ? fullCls.substring(dot + 1) : fullCls;
+              vanillaFallbackSpot = shortCls + "." + frame.getMethodName() + "()";
+            }
+          }
         }
-      }
-      pushLog("Matched " + modHits.size() + " active mods on Render thread.");
 
+        if (matchedMod == null) {
+          matchedMod = "Minecraft / LWJGL Engine";
+          matchedSpot = (vanillaFallbackSpot != null) ? vanillaFallbackSpot : "Native/Unknown Frame";
+        }
+        modHits.merge(matchedMod, 1, Integer::sum);
+        modAllocBytes.merge(matchedMod, allocDelta, Long::sum);
+        modHotspots.computeIfAbsent(matchedMod, k -> new HashMap<>()).merge(matchedSpot, 1, Integer::sum);
+      }
+
+      Map<String, Integer> labeledHits = new HashMap<>(modHits.size() + 2);
+      Map<String, Map<String, Integer>> labeledHotspots = new HashMap<>(modHotspots.size() + 2);
+      for (Map.Entry<String, Integer> e : modHits.entrySet()) {
+        String baseName = e.getKey();
+        long bytes = modAllocBytes.getOrDefault(baseName, 0L);
+        double mbPerSec = bytes / (1024.0 * 1024.0 * elapsedSec);
+        String label = (mbPerSec >= 15.0)
+          ? String.format("%s [%.0f MB/s]", baseName, mbPerSec)
+          : baseName;
+        labeledHits.put(label, e.getValue());
+        labeledHotspots.put(label, modHotspots.getOrDefault(baseName, Map.of()));
+      }
+
+      if (gpuSyncHits > 0) {
+        labeledHits.put("GPU Driver / Swap Stall (Zink/NVK)", gpuSyncHits);
+        labeledHotspots.put("GPU Driver / Swap Stall (Zink/NVK)", gpuHotspots);
+      }
+      if (gcElapsedMs > 15L) {
+        int gcEquivalentHits = Math.max(1, (int) (gcElapsedMs / SAMPLE_INTERVAL_MS));
+        labeledHits.put("JVM Garbage Collection (GC)", gcEquivalentHits);
+        labeledHotspots.put("JVM Garbage Collection (GC)", Map.of("STW Pauses [" + activeGcName + "] (" + gcElapsedMs + "ms / 8s)", gcEquivalentHits));
+      }
+
+      int totalAttributedSamples = Math.max(1, rawStacks.size() + gpuSyncHits);
       phaseProgress = 0.96f;
-      Map<String, Long> packWeights = measureResourcePacksFast(selectedPackIds, packTitles, resourcePackDir);
-      pushLog("Ranking Top 20 mods & resource packs...");
-      finalizeResults(modHits, modHotspots, packWeights, Math.max(1, rawStacks.size()));
+      Map<String, Long> packWeights = (side == TargetSide.CLIENT)
+        ? measureResourcePacksFast(selectedPackIds, packTitles, resourcePackDir)
+        : Map.of();
+      double budgetMs;
+      if (side == TargetSide.SERVER && server != null) {
+        double avgTickMs = server.getAverageTickTimeNanos() / 1_000_000.0;
+        budgetMs = Math.max(1.0, avgTickMs);
+      } else {
+        float avgFps = Math.max(15.0f, ThreedifiedProfiler.getCurrentFps());
+        budgetMs = 1000.0 / avgFps;
+      }
+      pushLog("Ranking Top 20 (" + side.label + ")...");
+      finalizeResults(side, labeledHits, labeledHotspots, packWeights, totalAttributedSamples, budgetMs);
       phaseProgress = 1.0f;
     } catch (InterruptedException ignored) {
     } finally {
@@ -246,9 +429,8 @@ public final class ThreedifiedBlameSampler {
   private static String resolveClassToMod(StackTraceElement frame) {
     String className = frame.getClassName();
     String methodName = frame.getMethodName();
-
     if (methodName.startsWith("handler$") || methodName.startsWith("redirect$") || methodName.startsWith("modify$")) {
-      String[] segs = methodName.split("\\$");
+      String[] segs = methodName.split("$");
       if (segs.length >= 3) {
         String modDisplay = MODID_TO_NAME.get(segs[2]);
         if (modDisplay != null && !"hexacreatecore".equals(segs[2])) {
@@ -256,22 +438,18 @@ public final class ThreedifiedBlameSampler {
         }
       }
     }
-
     String cached = CLASS_TO_SOURCE.get(className);
     if (cached != null) {
       return cached.isEmpty() ? null : cached;
     }
-
     int dollarIdx = className.indexOf('$');
     String baseClass = (dollarIdx > 0) ? className.substring(0, dollarIdx) : className;
-
     for (String prefix : IGNORED_PREFIXES) {
       if (baseClass.startsWith(prefix)) {
         CLASS_TO_SOURCE.put(className, "");
         return null;
       }
     }
-
     if (baseClass.startsWith("com.genesiz.hexacreatecore.")) {
       String sub = "HexaCreateCore";
       if (baseClass.contains(".astral_sorcery.")) sub = "HexaCreateCore (Astral)";
@@ -285,7 +463,7 @@ public final class ThreedifiedBlameSampler {
     }
 
     String[] parts = baseClass.split("\\.");
-    for (int i = 0; i < Math.min(4, parts.length); i++) {
+    for (int i = 0; Math.min(4, parts.length) > i; i++) {
       String seg = parts[i].toLowerCase();
       String modDisplay = MODID_TO_NAME.get(seg);
       if (modDisplay != null) {
@@ -293,31 +471,31 @@ public final class ThreedifiedBlameSampler {
         return modDisplay;
       }
     }
-
     String fallback = (parts.length >= 2) ? parts[1] : parts[0];
     String pretty = Character.toUpperCase(fallback.charAt(0)) + fallback.substring(1);
     CLASS_TO_SOURCE.put(className, pretty);
     return pretty;
   }
+
   private static void finalizeResults(
+    TargetSide side,
     Map<String, Integer> modHits,
     Map<String, Map<String, Integer>> modHotspots,
     Map<String, Long> packWeights,
-    int activeSamples
+    int activeSamples,
+    double budgetMs
   ) {
-    float avgFps = Math.max(15.0f, ThreedifiedProfiler.getCurrentFps());
-    double frameBudgetMs = 1000.0 / avgFps;
-    List list = new ArrayList<>(modHits.size() + packWeights.size());
+    List<BlameEntry> list = new ArrayList<>(modHits.size() + packWeights.size());
     for (Map.Entry<String, Integer> e : modHits.entrySet()) {
       String modName = e.getKey();
       int hits = e.getValue();
       double pct = (hits * 100.0) / activeSamples;
-      double estMs = (pct / 100.0) * frameBudgetMs;
+      double estMs = (pct / 100.0) * budgetMs;
       Map<String, Integer> rawSpots = modHotspots.getOrDefault(modName, Map.of());
-      List spots = new ArrayList<>(rawSpots.size());
+      List<HotspotDetail> spots = new ArrayList<>(rawSpots.size());
       for (Map.Entry<String, Integer> sp : rawSpots.entrySet()) {
         double spPct = (sp.getValue() * 100.0) / activeSamples;
-        double spMs = (spPct / 100.0) * frameBudgetMs;
+        double spMs = (spPct / 100.0) * budgetMs;
         spots.add(new HotspotDetail(sp.getKey(), sp.getValue(), spPct, spMs));
       }
       spots.sort(Comparator.comparingInt(HotspotDetail::hits).reversed());
@@ -332,9 +510,9 @@ public final class ThreedifiedBlameSampler {
       double packBudgetPct = Math.min(18.0, totalPackBytes / (12.0 * 1024.0 * 1024.0));
       for (Map.Entry<String, Long> e : packWeights.entrySet()) {
         double pct = (e.getValue() * packBudgetPct) / totalPackBytes;
-        double estMs = (pct / 100.0) * frameBudgetMs;
+        double estMs = (pct / 100.0) * budgetMs;
         double mb = e.getValue() / (1024.0 * 1024.0);
-        List packSpot = List.of(
+        List<HotspotDetail> packSpot = List.of(
           new HotspotDetail(String.format("Resource Pack Archive (%.2f MB)", mb), 1, pct, estMs)
         );
         list.add(new BlameEntry(e.getKey(), "PACK", 1, pct, estMs, packSpot));
@@ -348,8 +526,9 @@ public final class ThreedifiedBlameSampler {
     Minecraft mc = Minecraft.getInstance();
     if (mc != null && mc.player != null) {
       mc.execute(() -> mc.player.sendSystemMessage(Component.literal(
-        "§b[Threedified] §aBlame scan complete! Right-click any entry in the yellow panel to inspect."
+        "§b[Threedified] §a" + side.label + " blame scan complete! Right-click any entry in the yellow panel to inspect."
       )));
     }
   }
 }
+

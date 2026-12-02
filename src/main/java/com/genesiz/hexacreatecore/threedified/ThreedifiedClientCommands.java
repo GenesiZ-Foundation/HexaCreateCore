@@ -38,16 +38,33 @@ public final class ThreedifiedClientCommands {
             ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §aProfiler HUD following player."), false);
             return 1;
           }))
-          .then(Commands.literal("blame").executes(ctx -> {
-            if (ThreedifiedBlameSampler.startBlame()) {
-              ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §eSampling mods & resource packs for 10s..."), false);
-            } else {
-              ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §cBlame scan already running."), false);
-            }
-            return 1;
-          }))
+          .then(Commands.literal("blame")
+            .executes(ctx -> {
+              if (ThreedifiedBlameSampler.startBlame(ThreedifiedBlameSampler.TargetSide.CLIENT)) {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §eSampling Client thread & resource packs for 8s..."), false);
+              } else {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §cBlame scan already running."), false);
+              }
+              return 1;
+            })
+            .then(Commands.literal("client").executes(ctx -> {
+              if (ThreedifiedBlameSampler.startBlame(ThreedifiedBlameSampler.TargetSide.CLIENT)) {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §eSampling Client thread & resource packs for 8s..."), false);
+              } else {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §cBlame scan already running."), false);
+              }
+              return 1;
+            }))
+            .then(Commands.literal("server").executes(ctx -> {
+              if (ThreedifiedBlameSampler.startBlame(ThreedifiedBlameSampler.TargetSide.SERVER)) {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §eSampling Server tick thread for 8s..."), false);
+              } else {
+                ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §cBlame scan already running or no local server."), false);
+              }
+              return 1;
+            }))
+          )
         )
     );
   }
 }
-

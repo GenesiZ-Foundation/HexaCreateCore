@@ -1,5 +1,7 @@
-package com.genesiz.hexacreatecore.threedified.ambiance;
+package com.genesiz.hexacreatecore;
 
+import com.genesiz.hexacreatecore.compat.ExternalPerfConfigTuner;
+import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceClientSettings;
 import net.caffeinemc.mods.sodium.api.config.ConfigEntryPoint;
 import net.caffeinemc.mods.sodium.api.config.StorageEventHandler;
 import net.caffeinemc.mods.sodium.api.config.option.OptionImpact;
@@ -8,14 +10,24 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceLocation;
 
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntFunction;
 import java.util.function.IntSupplier;
 
+import static net.caffeinemc.mods.sodium.api.config.option.OptionImpact.HIGH;
 import static net.caffeinemc.mods.sodium.api.config.option.OptionImpact.LOW;
 import static net.caffeinemc.mods.sodium.api.config.option.OptionImpact.MEDIUM;
 
 public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint {
+
+  private enum ActionState { READY, COPIED }
+
+  private record Toggle(
+    String id, String name, String tooltip, OptionImpact impact,
+    boolean def, BooleanSupplier get, Consumer<Boolean> set
+  ) {}
 
   private record Slider(
     String id, String name, String tooltip, OptionImpact impact,
@@ -23,10 +35,29 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
     IntSupplier get, IntConsumer set, IntFunction<String> fmt
   ) {}
 
-  private record Group(String name, List<Slider> sliders) {}
+  private record Action(
+    String id, String name, String tooltip, OptionImpact impact,
+    String buttonLabel, Runnable onClick
+  ) {}
+
+  private record Group(String name, List<Toggle> toggles, List<Slider> sliders, List<Action> actions) {
+    Group(String name, List<Slider> sliders) {
+      this(name, List.of(), sliders, List.of());
+    }
+    Group(String name, List<Toggle> toggles, List<Slider> sliders) {
+      this(name, toggles, sliders, List.of());
+    }
+    static Group actions(String name, List<Action> actions) {
+      return new Group(name, List.of(), List.of(), actions);
+    }
+  }
+
   private record Page(String name, List<Group> groups) {}
 
-  private static final StorageEventHandler SAVE = AmbianceClientSettings::save;
+  private static final StorageEventHandler SAVE = () -> {
+    AmbianceClientSettings.save();
+    ExternalPerfConfigTuner.saveAll();
+  };
   private static final ResourceLocation ICON = ResourceLocation.fromNamespaceAndPath("hexacreatecore", "icon.png");
 
   private static final List<Page> SCHEMA = List.of(
@@ -99,6 +130,39 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
           MEDIUM, 5, 100, 1, 10,
           AmbianceClientSettings::getAstralVfxDistanceTenths, AmbianceClientSettings::setAstralVfxDistanceTenths, AmbianceClientSettings::formatAstralDistanceLabel)
       ))
+    )),
+    new Page("Performance", List.of(
+      new Group("External Mod Auto-Tuning",
+        List.of(
+          new Toggle("auto_tune_external", "Auto-Tune External Mods",
+            "Automatically applies tuned performance defaults to Cosmic Entropy, C2ME, Sable, and Distant Horizons on launch.",
+            MEDIUM, true,
+            ExternalPerfConfigTuner::isAutoTuneEnabled, ExternalPerfConfigTuner::setAutoTuneEnabled)
+        ),
+        List.of(
+          new Slider("cosmic_entropy_mode", "Cosmic Entropy FX",
+            "Controls Cosmic Entropy post-processing and OpenGL state capture (OFF saves ~3.5 ms/frame on Zink/NVK).",
+            HIGH, 0, 2, 1, 0,
+            ExternalPerfConfigTuner::getCosmicEntropyMode, ExternalPerfConfigTuner::setCosmicEntropyMode, ExternalPerfConfigTuner::formatCosmicEntropyLabel),
+          new Slider("c2me_threads", "C2ME Worker Threads (Restart)",
+            "Caps C2ME worldgen worker threads so CPU cores remain free for the render thread, server tick, and Vulkan driver.",
+            HIGH, 1, 12, 1, 1,
+            ExternalPerfConfigTuner::getC2meThreadsSlider, ExternalPerfConfigTuner::setC2meThreadsSlider, ExternalPerfConfigTuner::formatC2meThreadsLabel),
+          new Slider("sable_range", "Sable Physics Tracking Range",
+            "Controls Sable sub-level physics tracking distance and broad-phase check budget (160m cuts idle overhead by ~75%).",
+            MEDIUM, 64, 320, 32, 160,
+            ExternalPerfConfigTuner::getSableRangeBlocks, ExternalPerfConfigTuner::setSableRangeBlocks, ExternalPerfConfigTuner::formatSableRangeLabel),
+          new Slider("distant_horizons_preset", "Distant Horizons Auto-Tune",
+            "Automatically configures Distant Horizons LOD radius, thread budget, SURFACE_ONLY generator, and fog removal.",
+            HIGH, 0, 3, 1, 1,
+            ExternalPerfConfigTuner::getDhPreset, ExternalPerfConfigTuner::setDhPreset, ExternalPerfConfigTuner::formatDhPresetLabel)
+        )
+      ),
+      Group.actions("Java 21 Garbage Collector", List.of(
+        new Action("copy_zgc_args", "Java 21 ZGC Arguments",
+          "Copies recommended Java 21 Generational ZGC flags (-XX:+UseZGC -XX:+ZGenerational ...) to your clipboard for pasting into your launcher.",
+          LOW, "Copy Flags", ExternalPerfConfigTuner::copyZgcArgsToClipboard)
+      ))
     ))
   );
 
@@ -109,6 +173,15 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
       var pageBuilder = builder.createOptionPage().setName(Component.literal(page.name()));
       for (var group : page.groups()) {
         var groupBuilder = builder.createOptionGroup().setName(Component.literal(group.name()));
+        for (var t : group.toggles()) {
+          groupBuilder.addOption(builder.createBooleanOption(ResourceLocation.fromNamespaceAndPath("hexacreatecore", t.id()))
+            .setName(Component.literal(t.name()))
+            .setTooltip(Component.literal(t.tooltip()))
+            .setImpact(t.impact())
+            .setStorageHandler(SAVE)
+            .setDefaultValue(t.def())
+            .setBinding(t.set()::accept, t.get()::getAsBoolean));
+        }
         for (var s : group.sliders()) {
           groupBuilder.addOption(builder.createIntegerOption(ResourceLocation.fromNamespaceAndPath("hexacreatecore", s.id()))
             .setName(Component.literal(s.name()))
@@ -120,9 +193,31 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
             .setValueFormatter(v -> Component.literal(s.fmt().apply(v)))
             .setBinding(s.set()::accept, s.get()::getAsInt));
         }
+
+        for (var a : group.actions()) {
+          final ActionState[] state = { ActionState.READY };
+          groupBuilder.addOption(builder.createEnumOption(ResourceLocation.fromNamespaceAndPath("hexacreatecore", a.id()), ActionState.class)
+            .setName(Component.literal(a.name()))
+            .setTooltip(Component.literal(a.tooltip()))
+            .setImpact(a.impact())
+            .setStorageHandler(() -> {})
+            .setDefaultValue(ActionState.READY)
+            .setElementNameProvider(v -> {
+              if (v == ActionState.COPIED && state[0] != ActionState.COPIED) {
+                state[0] = ActionState.COPIED;
+                a.onClick().run();
+              } else if (v == ActionState.READY) {
+                state[0] = ActionState.READY;
+              }
+              return Component.literal(v == ActionState.COPIED ? "Copied!" : a.buttonLabel());
+            })
+            .setBinding(v -> {}, () -> state[0]));
+        }
+
         pageBuilder.addOptionGroup(groupBuilder);
       }
       mod.addPage(pageBuilder);
     }
   }
 }
+

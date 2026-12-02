@@ -449,7 +449,7 @@ public final class ThreedifiedProfilerHudRenderer {
         // Centered "Top 20 Blame" title
         poseStack.pushPose();
         poseStack.translate(0.0f, 0.0f, 0.25f);
-        String title = "Top 20 Blame";
+        String title = "Top 20 Blame [" + ThreedifiedBlameSampler.getActiveSide().label + "]";
         ThreeDifiedTextRenderer.draw3D(
           poseStack, bufferSource, font, title,
           -(font.width(title) * 0.5f), topPad, WARN_STYLE
@@ -558,11 +558,12 @@ public final class ThreedifiedProfilerHudRenderer {
             leftPad, topPad, backStyle
           );
 
+          var side = ThreedifiedBlameSampler.getActiveSide();
           String summary = String.format(
-            "Type: %s | Share: %.1f%% (~%.2f ms/frame) | Hits: %d",
-            "PACK".equals(detail.tag()) ? "Resource Pack" : "Mod",
-            detail.sharePct(), detail.estMs(), detail.hits()
+            "Side: %s | Share: %.1f%% (~%.2f %s) | Hits: %d",
+            side.label, detail.sharePct(), detail.estMs(), side.unit, detail.hits()
           );
+
           ThreeDifiedTextRenderer.draw3D(
             poseStack, bufferSource, font, summary,
             leftPad, topPad + 15.0f, TITLE_STYLE
@@ -590,7 +591,11 @@ public final class ThreedifiedProfilerHudRenderer {
             dy += 13.0f;
           }
         } else {
-          String title = "Top 20 Blame (Mods & Resource Packs)";
+          var side = ThreedifiedBlameSampler.getActiveSide();
+          String title = (side == ThreedifiedBlameSampler.TargetSide.SERVER)
+          ? "Top 20 Server Blame (ms/tick)"
+          : "Top 20 Client Blame (Mods & Packs)";
+
           ThreeDifiedTextRenderer.draw3D(
             poseStack, bufferSource, font, title,
             -(font.width(title) * 0.5f), topPad, WARN_STYLE

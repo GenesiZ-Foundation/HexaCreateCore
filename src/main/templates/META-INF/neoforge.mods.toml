@@ -24,7 +24,7 @@ Dive into a fully custom sandbox experience and expand your Creativity!
 '''
 
 [modproperties.${mod_id}]
-"sodium:config_api_user" = "com.genesiz.hexacreatecore.threedified.ambiance.HexaCreateSodiumConfigEntryPoint"
+"sodium:config_api_user" = "com.genesiz.hexacreatecore.HexaCreateSodiumConfigEntryPoint"
 
 [[mixins]]
 config="${mod_id}.mixins.json"

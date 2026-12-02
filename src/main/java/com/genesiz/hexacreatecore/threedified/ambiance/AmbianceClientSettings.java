@@ -28,30 +28,39 @@ public final class AmbianceClientSettings {
 
   private AmbianceClientSettings() {}
 
+  private static void refreshMeshTrackingState() {
+    MeshThreadPosTracker.setTrackingEnabled(
+      leafSwayRadiusMeters > 0 || plantSwayRadiusMeters > 0 || tideRadiusMeters > 0
+    );
+  }
+
   private static void ensureLoaded() {
     if (loaded) return;
     loaded = true;
-    if (!Files.exists(CONFIG_PATH)) return;
-    Properties props = new Properties();
-    try (InputStream in = Files.newInputStream(CONFIG_PATH)) {
-      props.load(in);
-      volumetricDistanceTenths = clampStep(parseInt(props, "volumetricDistanceTenths", 10), 10, 100, 1);
-      godrayMaxShafts          = clampStep(parseInt(props, "godrayMaxShafts", 48), 0, 128, 8);
-      leafSwayRadiusMeters     = clampStep(parseInt(props, "leafSwayRadiusMeters", 18), 0, 48, 2);
-      plantSwayRadiusMeters    = clampStep(parseInt(props, "plantSwayRadiusMeters", 14), 0, 32, 2);
-      maxSwayingPlants         = clampStep(parseInt(props, "maxSwayingPlants", 260), 40, 600, 20);
-      playerWakePercent        = clampStep(parseInt(props, "playerWakePercent", 100), 0, 200, 10);
-      tideRadiusMeters         = clampStep(parseInt(props, "tideRadiusMeters", 64), 0, 512, 8);
-      grassWindRadiusMeters    = clampStep(parseInt(props, "grassWindRadiusMeters", 44), 0, 96, 4);
-      footprintRadiusMeters    = clampStep(parseInt(props, "footprintRadiusMeters", 48), 0, 96, 4);
-      maxAmbianceParticles     = clampStep(parseInt(props, "maxAmbianceParticles", 420), 0, 840, 60);
-      maxLeafClusterBlocks     = clampStep(parseInt(props, "maxLeafClusterBlocks", 64), 16, 256, 16);
-      leafCanopyDepth          = clampStep(parseInt(props, "leafCanopyDepth", 1), 0, 4, 1);
-    } catch (Throwable ignored) {}
+    if (Files.exists(CONFIG_PATH)) {
+      Properties props = new Properties();
+      try (InputStream in = Files.newInputStream(CONFIG_PATH)) {
+        props.load(in);
+        volumetricDistanceTenths = clampStep(parseInt(props, "volumetricDistanceTenths", 10), 10, 100, 1);
+        godrayMaxShafts          = clampStep(parseInt(props, "godrayMaxShafts", 48), 0, 128, 8);
+        leafSwayRadiusMeters     = clampStep(parseInt(props, "leafSwayRadiusMeters", 18), 0, 48, 2);
+        plantSwayRadiusMeters    = clampStep(parseInt(props, "plantSwayRadiusMeters", 14), 0, 32, 2);
+        maxSwayingPlants         = clampStep(parseInt(props, "maxSwayingPlants", 260), 40, 600, 20);
+        playerWakePercent        = clampStep(parseInt(props, "playerWakePercent", 100), 0, 200, 10);
+        tideRadiusMeters         = clampStep(parseInt(props, "tideRadiusMeters", 64), 0, 512, 8);
+        grassWindRadiusMeters    = clampStep(parseInt(props, "grassWindRadiusMeters", 44), 0, 96, 4);
+        footprintRadiusMeters    = clampStep(parseInt(props, "footprintRadiusMeters", 48), 0, 96, 4);
+        maxAmbianceParticles     = clampStep(parseInt(props, "maxAmbianceParticles", 420), 0, 840, 60);
+        maxLeafClusterBlocks     = clampStep(parseInt(props, "maxLeafClusterBlocks", 64), 16, 256, 16);
+        leafCanopyDepth          = clampStep(parseInt(props, "leafCanopyDepth", 1), 0, 4, 1);
+      } catch (Throwable ignored) {}
+    }
+    refreshMeshTrackingState();
   }
 
   public static void save() {
     ensureLoaded();
+    refreshMeshTrackingState();
     Properties props = new Properties();
     props.setProperty("volumetricDistanceTenths", Integer.toString(volumetricDistanceTenths));
     props.setProperty("godrayMaxShafts", Integer.toString(godrayMaxShafts));
@@ -87,6 +96,7 @@ public final class AmbianceClientSettings {
     int clamped = Math.max(min, Math.min(max, val));
     return min + Math.round((float) (clamped - min) / step) * step;
   }
+
   public static int getVolumetricDistanceTenths() { ensureLoaded(); return volumetricDistanceTenths; }
   public static void setVolumetricDistanceTenths(int val) { volumetricDistanceTenths = clampStep(val, 10, 100, 1); save(); }
   public static float getVolumetricDistanceMultiplier() { return getVolumetricDistanceTenths() * 0.1f; }
@@ -120,7 +130,6 @@ public final class AmbianceClientSettings {
   public static int getTideRadiusMeters() { ensureLoaded(); return tideRadiusMeters; }
   public static void setTideRadiusMeters(int val) { tideRadiusMeters = clampStep(val, 0, 512, 8); save(); }
   public static float getTideRadius() { return (float) getTideRadiusMeters(); }
-
   public static int getGrassWindRadiusMeters() { ensureLoaded(); return grassWindRadiusMeters; }
   public static void setGrassWindRadiusMeters(int val) { grassWindRadiusMeters = clampStep(val, 0, 96, 4); save(); }
   public static float getGrassWindRadius() { return (float) getGrassWindRadiusMeters(); }
@@ -132,7 +141,6 @@ public final class AmbianceClientSettings {
   public static int getMaxAmbianceParticles() { ensureLoaded(); return maxAmbianceParticles; }
   public static void setMaxAmbianceParticles(int val) { maxAmbianceParticles = clampStep(val, 0, 840, 60); save(); }
   public static String formatParticlesLabel(int count) { return (count <= 0) ? "OFF" : (count + " motes"); }
-
 
   public static OptionInstance<Integer> createDistanceOption() {
     return new OptionInstance<>("options.hexacreatecore.volumetric_distance", OptionInstance.noTooltip(),
@@ -203,7 +211,7 @@ public final class AmbianceClientSettings {
     return new OptionInstance<>(
       "options.hexacreatecore.leaf_cluster_size",
       OptionInstance.noTooltip(),
-    (c, v) -> Component.literal("Max Leaf Cluster: " + formatClusterLabel(v * 16)),
+      (c, v) -> Component.literal("Max Leaf Cluster: " + formatClusterLabel(v * 16)),
       new OptionInstance.IntRange(1, 16),
       getMaxLeafClusterBlocks() / 16,
       step -> setMaxLeafClusterBlocks(step * 16)
@@ -228,7 +236,7 @@ public final class AmbianceClientSettings {
     return new OptionInstance<>(
       "options.hexacreatecore.leaf_canopy_depth",
       OptionInstance.noTooltip(),
-    (c, v) -> Component.literal("Leaf Canopy Depth: " + formatCanopyDepthLabel(v)),
+      (c, v) -> Component.literal("Leaf Canopy Depth: " + formatCanopyDepthLabel(v)),
       new OptionInstance.IntRange(0, 4),
       getLeafCanopyDepth(),
       AmbianceClientSettings::setLeafCanopyDepth
@@ -252,7 +260,5 @@ public final class AmbianceClientSettings {
   public static String formatAstralDistanceLabel(int tenths) {
     return String.format(java.util.Locale.ROOT, "%.1fx", tenths / 10.0f);
   }
-
-
 }
 

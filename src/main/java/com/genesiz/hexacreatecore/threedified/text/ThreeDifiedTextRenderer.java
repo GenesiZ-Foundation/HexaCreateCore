@@ -221,4 +221,19 @@ private static void draw3DInternal(
       net.minecraft.util.FastColor.ARGB32.blue(argb)
     );
   }
+
+  public static void draw3DFast(
+    PoseStack poseStack, MultiBufferSource bufferSource, Font font,
+    String text, float x, float y, TextEffectStyle style
+  ) {
+    if (text == null || text.isEmpty()) return;
+    float timeSec = (System.currentTimeMillis() % 600000L) / 1000.0f;
+    int col = style.sampleColor(0.5f, 0.5f, timeSec);
+    font.drawInBatch(
+      text, x, y, col, true,
+      poseStack.last().pose(), bufferSource,
+      Font.DisplayMode.NORMAL, 0, LightTexture.FULL_BRIGHT
+    );
+  }
+
 }
