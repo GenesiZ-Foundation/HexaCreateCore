@@ -38,6 +38,14 @@ public final class ThreedifiedClientCommands {
             ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §aProfiler HUD following player."), false);
             return 1;
           }))
+          .then(Commands.literal("blame").executes(ctx -> {
+            if (ThreedifiedBlameSampler.startBlame()) {
+              ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §eSampling mods & resource packs for 10s..."), false);
+            } else {
+              ctx.getSource().sendSuccess(() -> Component.literal("§b[Threedified] §cBlame scan already running."), false);
+            }
+            return 1;
+          }))
         )
     );
   }

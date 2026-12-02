@@ -43,6 +43,111 @@ public final class ThreedifiedProfilerHudRenderer {
     smoothedHudPos = null;
   }
 
+    private static int hoveredBlameRow = -1;
+  private static boolean hoveredBackButton = false;
+
+  private static final float HUD_SCALE = 0.0085F;
+  private static final float LEFT_W = 148.0f;
+  private static final float RIGHT_W = 216.0f;
+  private static final float PANEL_GAP = 10.0f;
+  private static final float TOTAL_W = LEFT_W + PANEL_GAP + RIGHT_W;
+  private static final float HEADER_H = 22.0f;
+  private static final float BODY_H = 146.0f;
+  private static final float HEADER_CENTER_Y = -66.0f;
+  private static final float BODY_CENTER_Y = HEADER_CENTER_Y + (HEADER_H * 0.5f) + 6.0f + (BODY_H * 0.5f);
+  private static final float BLAME_W = 264.0f;
+  private static final float BLAME_TOP_Y = HEADER_CENTER_Y - (HEADER_H * 0.5f);
+  private static final float BLAME_BOTTOM_Y = BODY_CENTER_Y + (BODY_H * 0.5f);
+  private static final float BLAME_H = BLAME_BOTTOM_Y - BLAME_TOP_Y;
+  private static final float BLAME_CENTER_Y = (BLAME_TOP_Y + BLAME_BOTTOM_Y) * 0.5f;
+  private static final float RIGHT_CENTER_X = (TOTAL_W * 0.5f) - (RIGHT_W * 0.5f);
+  private static final float BLAME_CENTER_X = RIGHT_CENTER_X + (RIGHT_W * 0.5f) + PANEL_GAP + (BLAME_W * 0.5f);
+
+  private static float getActiveBlameWidth(Font font) {
+    if (ThreedifiedBlameSampler.isRunning()) return BLAME_W;
+    var list = ThreedifiedBlameSampler.getResults();
+    int sel = ThreedifiedBlameSampler.getSelectedIndex();
+    if (sel >= 0 && list.size() > sel) {
+      var detail = list.get(sel);
+      float needed = Math.max(BLAME_W, font.width(detail.name()) + 76.0f);
+      String summary = String.format(
+        "Type: %s | Share: %.1f%% (~%.2f ms/frame) | Hits: %d",
+        "PACK".equals(detail.tag()) ? "Resource Pack" : "Mod",
+        detail.sharePct(), detail.estMs(), detail.hits()
+      );
+      needed = Math.max(needed, font.width(summary) + 18.0f);
+      var spots = detail.hotspots();
+      for (int s = 0; spots.size() > s; s++) {
+        var sp = spots.get(s);
+        String line = String.format(
+          "%d. %s  (%.1f%% | %.2fms | x%d)",
+          s + 1, sp.target(), sp.sharePct(), sp.estMs(), sp.hits()
+        );
+        needed = Math.max(needed, font.width(line) + 18.0f);
+      }
+      return Math.min(460.0f, needed);
+    }
+    return BLAME_W;
+  }
+
+  private static Vec3 projectEyeOntoBlamePanel(Minecraft mc) {
+    if (smoothedHudPos == null || mc.player == null) return null;
+    Vec3 camPos = mc.gameRenderer.getMainCamera().getPosition();
+    Vec3 rayDir = mc.player.getViewVector(1.0f);
+
+    double yawRad = Math.toRadians(-smoothedHudYaw - 180.0f);
+    double pitchRad = Math.toRadians(-smoothedHudPitch);
+    double cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+    double cp = Math.cos(pitchRad), sp = Math.sin(pitchRad);
+
+    Vec3 axisX = new Vec3(cy, 0.0, -sy);
+    Vec3 axisY = new Vec3(-sy * sp, -cp, -cy * sp);
+    Vec3 normal = new Vec3(sy * cp, -sp, cy * cp);
+
+    double denom = rayDir.dot(normal);
+    if (1.0e-4 > Math.abs(denom)) return null;
+    double t = smoothedHudPos.subtract(camPos).dot(normal) / denom;
+    if (!(t > 0.1) || t > 14.0) return null;
+
+    Vec3 hitWorld = camPos.add(rayDir.scale(t));
+    Vec3 rel = hitWorld.subtract(smoothedHudPos);
+    double hudX = rel.dot(axisX) / HUD_SCALE;
+    double hudY = rel.dot(axisY) / HUD_SCALE;
+
+    float activeW = getActiveBlameWidth(mc.font);
+    float activeCenterX = RIGHT_CENTER_X + (RIGHT_W * 0.5f) + PANEL_GAP + (activeW * 0.5f);
+    double localX = hudX - activeCenterX;
+    double localY = hudY - BLAME_CENTER_Y;
+    if (Math.abs(localX) > activeW * 0.5 || Math.abs(localY) > BLAME_H * 0.5) return null;
+    return new Vec3(localX, localY, 0.0);
+  }
+
+  @SubscribeEvent
+  public static void onRightClickBlamePanel(InputEvent.InteractionKeyMappingTriggered event) {
+    if (!event.isUseItem() || !ThreedifiedProfiler.isVisible()) return;
+    if (ThreedifiedBlameSampler.isRunning() || ThreedifiedBlameSampler.getResults().isEmpty()) return;
+
+    Minecraft mc = Minecraft.getInstance();
+    if (mc.screen != null || mc.player == null) return;
+
+    Vec3 hit = projectEyeOntoBlamePanel(mc);
+    if (hit == null) return;
+
+    int sel = ThreedifiedBlameSampler.getSelectedIndex();
+    if (sel >= 0) {
+      if (hoveredBackButton || (-(BLAME_H * 0.5f) + 24.0) > hit.y) {
+        ThreedifiedBlameSampler.clearSelection();
+        event.setSwingHand(true);
+        event.setCanceled(true);
+      }
+    } else if (hoveredBlameRow >= 0) {
+      ThreedifiedBlameSampler.selectEntry(hoveredBlameRow);
+      event.setSwingHand(true);
+      event.setCanceled(true);
+    }
+  }
+
+
   @SubscribeEvent
   public static void onMouseScroll(InputEvent.MouseScrollingEvent event) {
     if (!ThreedifiedProfiler.isVisible()) return;
@@ -292,6 +397,224 @@ public final class ThreedifiedProfilerHudRenderer {
       }
     }
     poseStack.popPose();
+    
+    // 4) YELLOW BOX: Top 20 Mods & Resource Packs Blame Panel (auto-widens for full detail view)
+    boolean blameRunning = ThreedifiedBlameSampler.isRunning();
+    var blameList = ThreedifiedBlameSampler.getResults();
+    if (blameRunning || !blameList.isEmpty()) {
+      float blameTopY = headerCenterY - (headerH * 0.5f);
+      float blameBottomY = bodyCenterY + (bodyH * 0.5f);
+      float blameH = blameBottomY - blameTopY;
+      float blameCenterY = (blameTopY + blameBottomY) * 0.5f;
+      float blameW = getActiveBlameWidth(font);
+      float blameCenterX = rightCenterX + (rightW * 0.5f) + gap + (blameW * 0.5f);
+
+      poseStack.pushPose();
+      poseStack.translate(blameCenterX, blameCenterY, 0.0f);
+      RawGeometry.drawDialogueNode(
+        poseStack, bufferSource, font,
+        0.0f, 0.0f, 0.0f,
+        blameW, blameH, 3.0f, 3.0f,
+        0xC8181408, 0xE6FACC15, List.of(), false
+      );
+
+      float leftPad = -(blameW * 0.5f) + 8.0f;
+      float topPad = -(blameH * 0.5f) + 7.0f;
+
+      if (blameRunning) {
+        float progress = ThreedifiedBlameSampler.getProgress();
+        int pct = Math.round(progress * 100.0f);
+
+        // Centered "Top 20 Blame" title
+        poseStack.pushPose();
+        poseStack.translate(0.0f, 0.0f, 0.25f);
+        String title = "Top 20 Blame";
+        ThreeDifiedTextRenderer.draw3D(
+          poseStack, bufferSource, font, title,
+          -(font.width(title) * 0.5f), topPad, WARN_STYLE
+        );
+        poseStack.popPose();
+
+        // Boss-HP-style animated loading bar centered below title
+        float barW = blameW - 28.0f;
+        float barH = 13.0f;
+        float barLeft = -(barW * 0.5f);
+        float barTop = topPad + 13.0f;
+        float barBot = barTop + barH;
+        float fillW = barW * Mth.clamp(progress, 0.0f, 1.0f);
+        float pulse = 0.82f + 0.18f * Mth.sin((System.currentTimeMillis() % 6000L) * 0.008f);
+
+        VertexConsumer barVc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+        Matrix4f bm = poseStack.last().pose();
+        // Dark bar track + gold border
+        RawGeometry.vertex(barVc, bm, barLeft, barTop, 0.18f, 0xD00B0904);
+        RawGeometry.vertex(barVc, bm, barLeft + barW, barTop, 0.18f, 0xD00B0904);
+        RawGeometry.vertex(barVc, bm, barLeft + barW, barBot, 0.18f, 0xD00B0904);
+        RawGeometry.vertex(barVc, bm, barLeft, barBot, 0.18f, 0xD00B0904);
+
+        if (fillW > 0.5f) {
+          int r = Math.min(255, Math.round(250 * pulse));
+          int g = Math.min(255, Math.round(190 * pulse));
+          int b = Math.min(255, Math.round(24 * pulse));
+          int fillCol = (0xE8 << 24) | (r << 16) | (g << 8) | b;
+          RawGeometry.vertex(barVc, bm, barLeft + 1.0f, barTop + 1.0f, 0.21f, fillCol);
+          RawGeometry.vertex(barVc, bm, barLeft + fillW - 1.0f, barTop + 1.0f, 0.21f, fillCol);
+          RawGeometry.vertex(barVc, bm, barLeft + fillW - 1.0f, barBot - 1.0f, 0.21f, fillCol);
+          RawGeometry.vertex(barVc, bm, barLeft + 1.0f, barBot - 1.0f, 0.21f, fillCol);
+        }
+
+        // Centered "[Sampling X%]" inside the loading bar + status header + bottom-to-top log feed
+        poseStack.pushPose();
+        poseStack.translate(0.0f, 0.0f, 0.28f);
+        String barLabel = "[Sampling " + pct + "%]";
+        ThreeDifiedTextRenderer.draw3D(
+          poseStack, bufferSource, font, barLabel,
+          -(font.width(barLabel) * 0.5f), barTop + 2.5f, TITLE_STYLE
+        );
+
+        float statusY = barBot + 6.0f;
+        ThreeDifiedTextRenderer.draw3D(
+          poseStack, bufferSource, font,
+          "Scanning mods & resource packs...",
+          leftPad, statusY, SUBTLE_STYLE
+        );
+
+        // Bottom-to-top log stack: newest at bottom, top 2 lines faded to 40% and 70% opacity
+        List<String> logs = ThreedifiedBlameSampler.getLogSnapshot();
+        float bottomY = (blameH * 0.5f) - 14.0f;
+        float lineStep = 11.5f;
+        int count = logs.size();
+
+        for (int idx = 0; idx < count; idx++) {
+          int fromBottom = (count - 1) - idx;
+          float logY = bottomY - fromBottom * lineStep;
+          if (statusY + 12.0f > logY) continue;
+
+          int alpha = 255;
+          if (idx == 0 && count >= 3) {
+            alpha = Math.round(255 * 0.40f); // 40% opacity closest to status header
+          } else if ((idx == 1 && count >= 3) || (idx == 0 && count == 2)) {
+            alpha = Math.round(255 * 0.70f); // 70% opacity second closest
+          }
+          int textColor = (alpha << 24) | 0xE2E8F0;
+          int outlineColor = (Math.round(alpha * 0.85f) << 24) | 0x0F172A;
+          TextEffectStyle logStyle = TextEffectStyle.outline(textColor, outlineColor);
+
+          String msg = logs.get(idx);
+          while (font.width(msg) > blameW - 18.0f && msg.length() > 8) {
+            msg = msg.substring(0, msg.length() - 4) + "...";
+          }
+          ThreeDifiedTextRenderer.draw3D(poseStack, bufferSource, font, msg, leftPad, logY, logStyle);
+        }
+
+        poseStack.popPose();
+      } else {
+        hoveredBlameRow = -1;
+        hoveredBackButton = false;
+        Vec3 hoverHit = projectEyeOntoBlamePanel(mc);
+        int selectedIdx = ThreedifiedBlameSampler.getSelectedIndex();
+
+        poseStack.translate(0.0f, 0.0f, 0.25f);
+
+        if (selectedIdx >= 0 && blameList.size() > selectedIdx) {
+          var detail = blameList.get(selectedIdx);
+
+          String fullHeader = detail.name();
+          while (font.width(fullHeader) > blameW - 56.0f && fullHeader.length() > 6) {
+            fullHeader = fullHeader.substring(0, fullHeader.length() - 4) + "...";
+          }
+          ThreeDifiedTextRenderer.draw3D(
+            poseStack, bufferSource, font, fullHeader,
+            -(font.width(fullHeader) * 0.5f), topPad, WARN_STYLE
+          );
+
+          if (hoverHit != null && (topPad + 14.0) > hoverHit.y && (-(blameW * 0.5f) + 52.0) > hoverHit.x) {
+            hoveredBackButton = true;
+          }
+          TextEffectStyle backStyle = hoveredBackButton ? HOT_STYLE : TITLE_STYLE;
+          ThreeDifiedTextRenderer.draw3D(
+            poseStack, bufferSource, font, "< Back",
+            leftPad, topPad, backStyle
+          );
+
+          String summary = String.format(
+            "Type: %s | Share: %.1f%% (~%.2f ms/frame) | Hits: %d",
+            "PACK".equals(detail.tag()) ? "Resource Pack" : "Mod",
+            detail.sharePct(), detail.estMs(), detail.hits()
+          );
+          ThreeDifiedTextRenderer.draw3D(
+            poseStack, bufferSource, font, summary,
+            leftPad, topPad + 15.0f, TITLE_STYLE
+          );
+
+          float dy = topPad + 30.0f;
+          var spots = detail.hotspots();
+          for (int s = 0; spots.size() > s; s++) {
+            var sp = spots.get(s);
+            String spotLine = String.format(
+              "%d. %s  (%.1f%% | %.2fms | x%d)",
+              s + 1, sp.target(), sp.sharePct(), sp.estMs(), sp.hits()
+            );
+            while (font.width(spotLine) > blameW - 16.0f && spotLine.length() > 14) {
+              int paren = spotLine.lastIndexOf("  (");
+              if (paren > 10) {
+                spotLine = spotLine.substring(0, paren - 3) + ".." + spotLine.substring(paren);
+              } else {
+                break;
+              }
+            }
+            TextEffectStyle spStyle = (sp.sharePct() >= 10.0) ? HOT_STYLE
+              : ((sp.sharePct() >= 3.0) ? WARN_STYLE : GOOD_STYLE);
+            ThreeDifiedTextRenderer.draw3D(poseStack, bufferSource, font, spotLine, leftPad, dy, spStyle);
+            dy += 13.0f;
+          }
+        } else {
+          String title = "Top 20 Blame (Mods & Resource Packs)";
+          ThreeDifiedTextRenderer.draw3D(
+            poseStack, bufferSource, font, title,
+            -(font.width(title) * 0.5f), topPad, WARN_STYLE
+          );
+
+          float colW = (blameW - 20.0f) * 0.5f;
+          if (hoverHit != null && hoverHit.y >= topPad + 14.0) {
+            int hCol = (hoverHit.x >= 0.0) ? 1 : 0;
+            int hRow = (int) Math.floor((hoverHit.y - (topPad + 15.0)) / 14.5);
+            if (hRow >= 0 && 10 > hRow) {
+              int candidate = hCol * 10 + hRow;
+              if (blameList.size() > candidate) {
+                hoveredBlameRow = candidate;
+              }
+            }
+          }
+
+          for (int i = 0; blameList.size() > i; i++) {
+            var item = blameList.get(i);
+            int col = i / 10;
+            int row = i % 10;
+            float cx = leftPad + col * (colW + 4.0f);
+            float cy = topPad + 16.0f + row * 14.5f;
+
+            boolean isHovered = (i == hoveredBlameRow);
+            TextEffectStyle st = isHovered ? TITLE_STYLE
+              : ((item.sharePct() >= 15.0) ? HOT_STYLE
+                : ((item.sharePct() >= 5.0) ? WARN_STYLE : GOOD_STYLE));
+            String tag = "PACK".equals(item.tag()) ? "[P]" : "[M]";
+            String rawName = item.name();
+            String suffix = String.format(" %.1f%%", item.sharePct());
+            String prefix = (isHovered ? "> " : "") + (i + 1) + "." + tag + " ";
+            String line = prefix + rawName + suffix;
+            while (font.width(line) > colW - 2.0f && rawName.length() > 4) {
+              rawName = rawName.substring(0, rawName.length() - 1);
+              line = prefix + rawName + ".." + suffix;
+            }
+            ThreeDifiedTextRenderer.draw3D(poseStack, bufferSource, font, line, cx, cy, st);
+          }
+        }
+      }
+
+      poseStack.popPose();
+    }
+
     poseStack.popPose();
     bufferSource.endBatch(RawGeometry.DIALOGUE_SOLID);
     bufferSource.endBatch();
