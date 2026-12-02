@@ -235,5 +235,24 @@ public final class AmbianceClientSettings {
     );
   }
 
+  private static int astralVfxDistanceTenths = 10; // 5 (0.5x) .. 100 (10.0x), default 10 (1.0x)
+
+  public static int getAstralVfxDistanceTenths() {
+    return astralVfxDistanceTenths;
+  }
+
+  public static void setAstralVfxDistanceTenths(int tenths) {
+    astralVfxDistanceTenths = net.minecraft.util.Mth.clamp(tenths, 5, 100);
+  }
+
+  public static float getAstralVfxDistanceScale() {
+    return astralVfxDistanceTenths / 10.0f;
+  }
+
+  public static String formatAstralDistanceLabel(int tenths) {
+    return String.format(java.util.Locale.ROOT, "%.1fx", tenths / 10.0f);
+  }
+
+
 }
 

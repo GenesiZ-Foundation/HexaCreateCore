@@ -5,6 +5,7 @@ import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceFluidField;
 import com.genesiz.hexacreatecore.threedified.ambiance.AmbiancePlayerWake;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import it.unimi.dsi.fastutil.longs.LongSets;
@@ -40,6 +41,7 @@ import org.joml.Vector3f;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 
@@ -53,11 +55,11 @@ public final class PlantSwayHook {
   private static final float[] CHUNK_WIND_X = new float[WIND_SUBCELLS];
   private static final float[] CHUNK_WIND_Z = new float[WIND_SUBCELLS];
 
-
   private static final Vector3f FLUID_SAMPLE = new Vector3f();
   private static final PlantMesh[] EMPTY_PLANTS =
 (PlantMesh[]) java.lang.reflect.Array.newInstance(PlantMesh.class, 0);
   private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet();
+  private static final Long2IntOpenHashMap DELAYED_DIRTY_SECTIONS = new Long2IntOpenHashMap(64);
 
   private static final Map<Long, CachedPlantChunk> CHUNK_CACHE = new HashMap<>(128);
   private static volatile LongSet suppressedPlantBlocks = LongSets.EMPTY_SET;
@@ -67,12 +69,9 @@ public final class PlantSwayHook {
   private static double lastEvalX = Double.NaN;
   private static double lastEvalY = Double.NaN;
   private static double lastEvalZ = Double.NaN;
-  private static float lastLookX = Float.NaN;
-  private static float lastLookZ = Float.NaN;
 
   private static float lastPlantRadius = -1.0f;
   private static int lastMaxPlants = -1;
-
 
   private PlantSwayHook() {}
 
@@ -98,13 +97,62 @@ public final class PlantSwayHook {
   }
 
   public static void invalidateChunk(int cx, int cz) {
+    removeCachedChunk(cx, cz);
+    removeCachedChunk(cx - 1, cz);
+    removeCachedChunk(cx + 1, cz);
+    removeCachedChunk(cx, cz - 1);
+    removeCachedChunk(cx, cz + 1);
+    lastEvalX = Double.NaN;
+  }
+
+  private static void removeCachedChunk(int cx, int cz) {
     long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
-    if (CHUNK_CACHE.remove(key) != null) {
-      lastEvalX = Double.NaN;
+    CachedPlantChunk removed = CHUNK_CACHE.remove(key);
+    if (removed != null) {
+      for (PlantMesh plant : removed.plants) {
+        for (long sec : plant.uniqueSections) {
+          PENDING_DIRTY_SECTIONS.add(sec);
+          DELAYED_DIRTY_SECTIONS.put(sec, 8);
+        }
+      }
+    }
+  }
+
+  private static void evictFarChunks(int centerChunkX, int centerChunkZ, int keepRadius) {
+    Iterator<Map.Entry<Long, CachedPlantChunk>> it = CHUNK_CACHE.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<Long, CachedPlantChunk> entry = it.next();
+      long key = entry.getKey();
+      int cx = (int) (key >> 32);
+      int cz = (int) key;
+      if (Math.abs(cx - centerChunkX) > keepRadius || Math.abs(cz - centerChunkZ) > keepRadius) {
+        for (PlantMesh plant : entry.getValue().plants) {
+          if (plant.active) {
+            for (long sec : plant.uniqueSections) {
+              PENDING_DIRTY_SECTIONS.add(sec);
+            }
+          }
+        }
+        it.remove();
+      }
     }
   }
 
   private static void flushPendingSectionRebuilds(int maxPerFrame) {
+    if (!DELAYED_DIRTY_SECTIONS.isEmpty()) {
+      var delayedIt = DELAYED_DIRTY_SECTIONS.long2IntEntrySet().fastIterator();
+      while (delayedIt.hasNext()) {
+        var entry = delayedIt.next();
+        int timer = entry.getIntValue() - 1;
+        if (timer <= 0) {
+          PENDING_DIRTY_SECTIONS.add(entry.getLongKey());
+          delayedIt.remove();
+        } else {
+          entry.setValue(timer);
+        }
+      }
+    }
+
     if (PENDING_DIRTY_SECTIONS.isEmpty()) return;
     var it = PENDING_DIRTY_SECTIONS.iterator();
     int rebuilt = 0;
@@ -120,6 +168,8 @@ public final class PlantSwayHook {
     CHUNK_CACHE.clear();
     suppressedPlantBlocks = LongSets.EMPTY_SET;
     dirtySections.clear();
+    PENDING_DIRTY_SECTIONS.clear();
+    DELAYED_DIRTY_SECTIONS.clear();
     cachedLevel = null;
     lastEvalX = Double.NaN;
     lastPlantRadius = -1.0f;
@@ -140,8 +190,9 @@ public final class PlantSwayHook {
         suppressedPlantBlocks = LongSets.EMPTY_SET;
         PENDING_DIRTY_SECTIONS.addAll(dirtySections);
         dirtySections.clear();
+        DELAYED_DIRTY_SECTIONS.clear();
       }
-      flushPendingSectionRebuilds(4);
+      flushPendingSectionRebuilds(16);
       lastPlantRadius = 0.0f;
       return;
     }
@@ -151,18 +202,17 @@ public final class PlantSwayHook {
       clear();
       cachedLevel = level;
     }
-    if (CHUNK_CACHE.size() > 256) {
-      CHUNK_CACHE.clear();
-      lastEvalX = Double.NaN;
-    }
-
-    flushPendingSectionRebuilds(2);
 
     Vec3 camPos = camera.getPosition();
     int centerChunkX = Mth.floor(camPos.x) >> 4;
     int centerChunkZ = Mth.floor(camPos.z) >> 4;
 
-    int buildBudget = 1;
+    if (CHUNK_CACHE.size() > 256) {
+      evictFarChunks(centerChunkX, centerChunkZ, chunkRadius + 3);
+    }
+
+    int buildBudget = 8;
+    boolean builtAny = false;
     for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
       int cz = centerChunkZ + dz;
       for (int dx = -chunkRadius; dx <= chunkRadius; dx++) {
@@ -173,7 +223,7 @@ public final class PlantSwayHook {
           if (level.getChunkSource().getChunkNow(cx, cz) == null) continue;
           buildBudget--;
           CHUNK_CACHE.put(key, new CachedPlantChunk(buildChunkPlants(level, cx, cz)));
-          lastEvalX = Double.NaN;
+          builtAny = true;
         }
       }
     }
@@ -182,9 +232,9 @@ public final class PlantSwayHook {
     double moveDy = camPos.y - lastEvalY;
     double moveDz = camPos.z - lastEvalZ;
     float moveSpeed = AmbiancePlayerWake.horizSpeed;
-    double evalThresholdSq = (moveSpeed > 0.65f) ? 64.0 : 12.25;
-    if (Double.isNaN(lastEvalX) || lastPlantRadius != swayRadius || lastMaxPlants != maxPlants
-        || (moveDx * moveDx + moveDy * moveDy + moveDz * moveDz) >= evalThresholdSq) {
+    double evalThresholdSq = (moveSpeed > 0.65f) ? 36.0 : 9.0;
+    if (builtAny || Double.isNaN(lastEvalX) || lastPlantRadius != swayRadius || lastMaxPlants != maxPlants
+    || (moveDx * moveDx + moveDy * moveDy + moveDz * moveDz) >= evalThresholdSq) {
       lastEvalX = camPos.x;
       lastEvalY = camPos.y;
       lastEvalZ = camPos.z;
@@ -192,6 +242,8 @@ public final class PlantSwayHook {
       lastMaxPlants = maxPlants;
       updateActivePlantsAndSuppressedSet(centerChunkX, centerChunkZ, chunkRadius, camPos.x, camPos.y, camPos.z, swayRadius, maxPlants);
     }
+
+    flushPendingSectionRebuilds(16);
 
     Vector3f look = camera.getLookVector();
     float lookHorizSq = look.x * look.x + look.z * look.z;
@@ -212,7 +264,6 @@ public final class PlantSwayHook {
     float pVx = AmbiancePlayerWake.vx * wakeMult;
     float pVz = AmbiancePlayerWake.vz * wakeMult;
     float pSpeed = AmbiancePlayerWake.speed * wakeMult;
-
     for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
       int cz = centerChunkZ + dz;
       float chunkRelZ = (cz * 16 + 8.0f) - (float) camPos.z;
@@ -227,7 +278,6 @@ public final class PlantSwayHook {
         long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
         CachedPlantChunk cached = CHUNK_CACHE.get(key);
         if (cached == null || cached.plants.length == 0) continue;
-
         vc = renderChunkPlants(
           bufferSource, vc, mat, level, cached.plants, cx, cz,
           camPos.x, camPos.y, camPos.z, checkCone, fwdX, fwdZ,
@@ -235,12 +285,10 @@ public final class PlantSwayHook {
         );
       }
     }
-
     if (vc != null && bufferSource instanceof MultiBufferSource.BufferSource bs) {
       bs.endBatch(RenderType.cutoutMipped());
     }
   }
-
   private static VertexConsumer renderChunkPlants(
     MultiBufferSource bufferSource,
     VertexConsumer vc,
@@ -258,10 +306,8 @@ public final class PlantSwayHook {
     int subMask = 0;
     int chunkBaseX = cx << 4;
     int chunkBaseZ = cz << 4;
-
     for (PlantMesh plant : plants) {
       if (!plant.active) continue;
-
       float relX = (float) (plant.worldX + 0.5 - camX);
       float relZ = (float) (plant.worldZ + 0.5 - camZ);
       float hDistSq = relX * relX + relZ * relZ;
@@ -269,11 +315,9 @@ public final class PlantSwayHook {
         float dot = relX * fwdX + relZ * fwdZ;
         if (dot < 0.0f && (dot * dot) > (0.18f * hDistSq)) continue;
       }
-
       if (vc == null) {
         vc = bufferSource.getBuffer(RenderType.cutoutMipped());
       }
-
       int subIdx = (((plant.worldZ & 15) >> 2) << 2) | ((plant.worldX & 15) >> 2);
       if ((subMask & (1 << subIdx)) == 0) {
         subMask |= (1 << subIdx);
@@ -289,7 +333,6 @@ public final class PlantSwayHook {
         CHUNK_WIND_X[subIdx] = FLUID_SAMPLE.x;
         CHUNK_WIND_Z[subIdx] = FLUID_SAMPLE.z;
       }
-
       float baseWindX = CHUNK_WIND_X[subIdx];
       float baseWindZ = CHUNK_WIND_Z[subIdx];
       float gust = 0.72f + 0.28f * Mth.sin(simTicks * 0.14f + plant.phaseOffset);
@@ -302,7 +345,6 @@ public final class PlantSwayHook {
         windX = Mth.clamp(baseWindX * 1.35f * gust, -0.14f, 0.14f);
         windZ = Mth.clamp(baseWindZ * 1.35f * gust, -0.14f, 0.14f);
       }
-
       float pushX = 0.0f;
       float pushZ = 0.0f;
       if (hasWake) {
@@ -323,12 +365,10 @@ public final class PlantSwayHook {
           }
         }
       }
-
       emitBentPlantQuads(vc, mat, plant, camX, camY, camZ, windX, windZ, pushX, pushZ, simTicks);
     }
     return vc;
   }
-
 
 
   private static void emitBentPlantQuads(
@@ -343,37 +383,30 @@ public final class PlantSwayHook {
     float baseRelX = (float) (plant.worldX - camX);
     float baseRelY = (float) (plant.baseY - camY);
     float baseRelZ = (float) (plant.worldZ - camZ);
-
     float[] pos = plant.positions;
     float[] uvs = plant.uvs;
     int[] cols = plant.colors;
     int[] lights = plant.lights;
     float[] bendFactors = plant.bendFactors;
-
     float totalBendX = windX + pushX;
     float totalBendZ = windZ + pushZ;
     int segCount = bendFactors.length - 1;
-
     float prevDx = 0.0f;
     float prevDy = 0.0f;
     float prevDz = 0.0f;
-
     for (int s = 0; s < segCount; s++) {
       float topLy = s + 1.0f;
       float topFactor = bendFactors[s + 1];
       float topDx = totalBendX * topFactor;
       float topDz = totalBendZ * topFactor;
-
       if (plant.isKelp) {
         float hFrac = topLy / plant.totalHeight;
         float wavePhase = topLy * 0.85f - simTicks * 0.09f + plant.phaseOffset;
         topDx += Mth.sin(wavePhase) * 0.11f * hFrac;
         topDz += Mth.cos(wavePhase * 0.85f) * 0.11f * hFrac;
       }
-
       float topBendSq = topDx * topDx + topDz * topDz;
       float topDy = -Math.min(0.28f * topLy, topBendSq * 0.35f);
-
       int qStart = s * 4;
       int qEnd = qStart + 4;
       for (int q = qStart; q < qEnd; q++) {
@@ -384,19 +417,16 @@ public final class PlantSwayHook {
         int g = (argb >> 8) & 0xFF;
         int b = argb & 0xFF;
         int light = lights[q];
-
         vc.addVertex(mat, baseRelX + pos[pBase] + topDx,     baseRelY + pos[pBase + 1] + topDy,  baseRelZ + pos[pBase + 2] + topDz).setColor(r, g, b, 255).setUv(uvs[uvBase],     uvs[uvBase + 1]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
         vc.addVertex(mat, baseRelX + pos[pBase + 3] + prevDx, baseRelY + pos[pBase + 4] + prevDy, baseRelZ + pos[pBase + 5] + prevDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 2], uvs[uvBase + 3]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
         vc.addVertex(mat, baseRelX + pos[pBase + 6] + prevDx, baseRelY + pos[pBase + 7] + prevDy, baseRelZ + pos[pBase + 8] + prevDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 4], uvs[uvBase + 5]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
         vc.addVertex(mat, baseRelX + pos[pBase + 9] + topDx,  baseRelY + pos[pBase + 10] + topDy, baseRelZ + pos[pBase + 11] + topDz).setColor(r, g, b, 255).setUv(uvs[uvBase + 6], uvs[uvBase + 7]).setOverlay(OverlayTexture.NO_OVERLAY).setLight(light).setNormal(0.0f, 1.0f, 0.0f);
       }
-
       prevDx = topDx;
       prevDy = topDy;
       prevDz = topDz;
     }
   }
-
   private static void updateActivePlantsAndSuppressedSet(
     int centerChunkX, int centerChunkZ, int chunkRadius,
     double camX, double camY, double camZ,
@@ -405,34 +435,28 @@ public final class PlantSwayHook {
     LongOpenHashSet nextSuppressed = new LongOpenHashSet(256);
     LongOpenHashSet nextSections = new LongOpenHashSet(16);
     int activeCount = 0;
-
     float swayRadiusSq = swayRadius * swayRadius;
     float keepRadius = swayRadius + 3.5f;
     float keepRadiusSq = keepRadius * keepRadius;
-
     for (int ring = 0; ring <= chunkRadius; ring++) {
       for (int dz = -ring; dz <= ring; dz++) {
         int cz = centerChunkZ + dz;
         for (int dx = -ring; dx <= ring; dx++) {
           if (Math.max(Math.abs(dx), Math.abs(dz)) != ring) continue;
-
           int cx = centerChunkX + dx;
           long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
           CachedPlantChunk cached = CHUNK_CACHE.get(key);
           if (cached == null || cached.plants.length == 0) continue;
-
           for (PlantMesh plant : cached.plants) {
             if (activeCount >= maxPlants) {
               plant.active = false;
               continue;
             }
-
             double dX = (plant.worldX + 0.5) - camX;
             double dY = (plant.baseY + plant.totalHeight * 0.5) - camY;
             double dZ = (plant.worldZ + 0.5) - camZ;
             double rSq = plant.active ? keepRadiusSq : swayRadiusSq;
             boolean inRange = (dX * dX + dY * dY + dZ * dZ) <= rSq;
-
             plant.active = inRange;
             if (inRange) {
               activeCount++;
@@ -448,27 +472,31 @@ public final class PlantSwayHook {
         }
       }
     }
-
     LongSet prevSuppressed = suppressedPlantBlocks;
     if (!nextSuppressed.equals(prevSuppressed)) {
       suppressedPlantBlocks = nextSuppressed;
       for (long sec : nextSections) {
-        if (!dirtySections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
+        if (!dirtySections.contains(sec)) {
+          PENDING_DIRTY_SECTIONS.add(sec);
+          DELAYED_DIRTY_SECTIONS.put(sec, 4);
+        }
       }
       for (long sec : dirtySections) {
-        if (!nextSections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
+        if (!nextSections.contains(sec)) {
+          PENDING_DIRTY_SECTIONS.add(sec);
+          DELAYED_DIRTY_SECTIONS.put(sec, 4);
+        }
       }
       dirtySections = nextSections;
     }
   }
-
 
   private static PlantMesh[] buildChunkPlants(ClientLevel level, int cx, int cz) {
     Minecraft mc = Minecraft.getInstance();
     int baseX = cx << 4;
     int baseZ = cz << 4;
 
-    List plants = new ArrayList();
+    List<PlantMesh> plants = new ArrayList<>();
     BlockPos.MutableBlockPos cursor = new BlockPos.MutableBlockPos();
     BlockPos.MutableBlockPos abovePos = new BlockPos.MutableBlockPos();
     BlockPos.MutableBlockPos belowPos = new BlockPos.MutableBlockPos();
@@ -493,7 +521,7 @@ public final class PlantSwayHook {
               continue;
             }
 
-            List segmentStates = new ArrayList();
+            List<BlockState> segmentStates = new ArrayList<>();
             int stalkY = wy;
             while (stalkY < topY) {
               abovePos.set(wx, stalkY, wz);
@@ -520,7 +548,7 @@ public final class PlantSwayHook {
             }
             abovePos.set(wx, wy + 1, wz);
             BlockState upperState = level.getBlockState(abovePos);
-            List segs = new ArrayList(2);
+            List<BlockState> segs = new ArrayList<>(2);
             segs.add(state);
             if (upperState.getBlock() instanceof DoublePlantBlock) {
               segs.add(upperState);
@@ -534,7 +562,7 @@ public final class PlantSwayHook {
             continue;
           }
 
-          List singleSeg = new ArrayList(1);
+          List<BlockState> singleSeg = new ArrayList<>(1);
           singleSeg.add(state);
           long[] packed = new long[] { BlockPos.asLong(wx, wy, wz) };
           plants.add(buildCrossColumnMesh(mc, level, wx, wy, wz, singleSeg, packed, false));
@@ -546,18 +574,14 @@ public final class PlantSwayHook {
       return EMPTY_PLANTS;
     }
 
-    PlantMesh[] arr = new PlantMesh[plants.size()];
-    for (int i = 0; i < plants.size(); i++) {
-      arr[i] = (PlantMesh) plants.get(i);
-    }
-    return arr;
+    return plants.toArray(new PlantMesh[0]);
   }
 
   private static PlantMesh buildCrossColumnMesh(
     Minecraft mc,
     ClientLevel level,
     int wx, int baseY, int wz,
-    List segmentStates,
+    List<BlockState> segmentStates,
     long[] packedBlocks,
     boolean isKelp
   ) {
@@ -577,12 +601,12 @@ public final class PlantSwayHook {
     int qIdx = 0;
 
     for (int s = 0; s < segCount; s++) {
-      BlockState state = (BlockState) segmentStates.get(s);
+      BlockState state = segmentStates.get(s);
       segPos.set(wx, baseY + s, wz);
 
       TextureAtlasSprite sprite = mc.getModelManager()
-      .getModel(BlockModelShaper.stateToModelLocation(state))
-      .getParticleIcon(ModelData.EMPTY);
+          .getModel(BlockModelShaper.stateToModelLocation(state))
+          .getParticleIcon(ModelData.EMPTY);
 
       int rawTint = mc.getBlockColors().getColor(state, level, segPos, 0);
       int argb = (rawTint == -1) ? 0xFFFFFFFF : (0xFF000000 | (rawTint & 0x00FFFFFF));
@@ -623,13 +647,14 @@ public final class PlantSwayHook {
 
     return new PlantMesh(
       wx, baseY, wz,
-    (float) segCount,
+      (float) segCount,
       phaseOffset,
       isKelp,
       packedBlocks,
       posArr, uvArr, colArr, lightArr
     );
   }
+
 
   private static int writeQuad(
     float[] posArr, float[] uvArr, int[] colArr, int[] lightArr,
@@ -645,13 +670,11 @@ public final class PlantSwayHook {
     posArr[pBase + 3]  = x1; posArr[pBase + 4]  = y1; posArr[pBase + 5]  = z1;
     posArr[pBase + 6]  = x2; posArr[pBase + 7]  = y2; posArr[pBase + 8]  = z2;
     posArr[pBase + 9]  = x3; posArr[pBase + 10] = y3; posArr[pBase + 11] = z3;
-
     System.arraycopy(uv, 0, uvArr, qIdx * 8, 8);
     colArr[qIdx] = argb;
     lightArr[qIdx] = light;
     return qIdx + 1;
   }
-
   private static final class PlantMesh {
     final int worldX;
     final int baseY;
@@ -667,7 +690,6 @@ public final class PlantSwayHook {
     final int[] colors;
     final int[] lights;
     boolean active;
-
     PlantMesh(
       int worldX, int baseY, int worldZ,
       float totalHeight, float phaseOffset, boolean isKelp,
@@ -681,13 +703,11 @@ public final class PlantSwayHook {
       this.phaseOffset = phaseOffset;
       this.isKelp = isKelp;
       this.packedBlocks = packedBlocks;
-
       LongOpenHashSet secSet = new LongOpenHashSet(2);
       for (int i = 0; i < packedBlocks.length; i++) {
         secSet.add(SectionPos.blockToSection(packedBlocks[i]));
       }
       this.uniqueSections = secSet.toLongArray();
-
       int segCount = packedBlocks.length;
       this.bendFactors = new float[segCount + 1];
       float invH = 1.0f / Math.max(1.0f, totalHeight);
@@ -695,13 +715,11 @@ public final class PlantSwayHook {
         float hFrac = Mth.clamp(s * invH, 0.0f, 1.0f);
         this.bendFactors[s] = hFrac * Mth.sqrt(hFrac);
       }
-
       this.positions = positions;
       this.uvs = uvs;
       this.colors = colors;
       this.lights = lights;
     }
   }
-
   private record CachedPlantChunk(PlantMesh[] plants) {}
 }

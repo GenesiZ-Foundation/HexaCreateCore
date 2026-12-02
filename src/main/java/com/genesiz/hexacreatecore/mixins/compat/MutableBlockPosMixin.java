@@ -17,9 +17,7 @@ public abstract class MutableBlockPosMixin {
   )
   private void hexacreatecore$trackMeshingPos(int x, int y, int z, CallbackInfoReturnable<BlockPos.MutableBlockPos> cir) {
     LeafPatchSwayHook.recordThreadBlockPos(x, y, z);
-    WaterTideSurfaceHook.setCurrentThreadWaterSuppressed(
-      WaterTideSurfaceHook.isWaterSuppressed(BlockPos.asLong(x, y, z))
-    );
+    WaterTideSurfaceHook.recordThreadBlockPos(x, y, z);
   }
 }
 

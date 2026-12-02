@@ -1400,4 +1400,745 @@ public final class UnifiedVolumetricEngine {
     }
   }
 
+  public static void renderSolarCubeVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    float centerX, float centerY, float centerZ,
+    float coreHalf,
+    float coronaThickness,
+    int coronaShells,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
+    ps.pushPose();
+    ps.translate(centerX, centerY, centerZ);
+
+    Matrix4f m = ps.last().pose();
+    if (autoFlush) {
+      RenderSystem.enableDepthTest();
+      RenderSystem.enableBlend();
+      RenderSystem.defaultBlendFunc();
+      RenderSystem.disableCull();
+      RenderSystem.depthMask(false);
+    }
+
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    int res = 4;
+
+    // 1) Subdivided 3D Solar Photosphere Cube (shellT = 0.0)
+    emitSubdividedVolumetricCube(vc, m, coreHalf, res, 0.0f, timeSeconds, dictionary);
+
+    // 2) Concentric Feathered Volumetric Corona Cubes (shellT = 1/N .. 1.0)
+    int shells = Math.max(2, coronaShells);
+    for (int s = 1; s <= shells; s++) {
+      float shellT = (float) s / shells;
+      float pulse = 1.0f + 0.03f * Mth.sin(timeSeconds * 3.2f - shellT * 2.5f);
+      float h = (coreHalf + coronaThickness * shellT) * pulse;
+      emitSubdividedVolumetricCube(vc, m, h, 3, shellT, timeSeconds, dictionary);
+    }
+
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+    ps.popPose();
+  }
+
+  private static void emitSubdividedVolumetricCube(
+    VertexConsumer vc, Matrix4f m, float half, int res, float shellT, float timeSeconds, VolumetricDictionary dict
+  ) {
+    float invRes = 2.0f / res;
+    for (int face = 0; face < 6; face++) {
+      for (int iv = 0; iv < res; iv++) {
+        float v0 = -1.0f + iv * invRes;
+        float v1 = v0 + invRes;
+        for (int iu = 0; iu < res; iu++) {
+          float u0 = -1.0f + iu * invRes;
+          float u1 = u0 + invRes;
+
+          int c00 = sampleCubeFaceVertex(dict, face, u0, v0, shellT, timeSeconds);
+          int c10 = sampleCubeFaceVertex(dict, face, u1, v0, shellT, timeSeconds);
+          int c11 = sampleCubeFaceVertex(dict, face, u1, v1, shellT, timeSeconds);
+          int c01 = sampleCubeFaceVertex(dict, face, u0, v1, shellT, timeSeconds);
+          if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
+
+          pushCubePatchCorner(vc, m, half, face, u0, v0, c00);
+          pushCubePatchCorner(vc, m, half, face, u1, v0, c10);
+          pushCubePatchCorner(vc, m, half, face, u1, v1, c11);
+          pushCubePatchCorner(vc, m, half, face, u0, v1, c01);
+        }
+      }
+    }
+  }
+
+  private static int sampleCubeFaceVertex(VolumetricDictionary dict, int face, float u, float v, float shellT, float t) {
+    float nx, ny, nz;
+    if (face == 0)      { nx = u;  ny = 1.0f;  nz = v;  }
+    else if (face == 1) { nx = u;  ny = -1.0f; nz = -v; }
+    else if (face == 2) { nx = u;  ny = v;     nz = 1.0f; }
+    else if (face == 3) { nx = -u; ny = v;     nz = -1.0f; }
+    else if (face == 4) { nx = 1.0f;  ny = v;  nz = -u; }
+    else                { nx = -1.0f; ny = v;  nz = u;  }
+    return dict.sampleShellArgb(nx, ny, nz, shellT, t);
+  }
+
+  private static void pushCubePatchCorner(VertexConsumer vc, Matrix4f m, float half, int face, float u, float v, int col) {
+    float x, y, z;
+    if (face == 0)      { x = u;  y = 1.0f;  z = v;  }
+    else if (face == 1) { x = u;  y = -1.0f; z = -v; }
+    else if (face == 2) { x = u;  y = v;     z = 1.0f; }
+    else if (face == 3) { x = -u; y = v;     z = -1.0f; }
+    else if (face == 4) { x = 1.0f;  y = v;  z = -u; }
+    else                { x = -1.0f; y = v;  z = u;  }
+    RawGeometry.vertex(vc, m, x * half, y * half, z * half, col);
+  }
+
+  public static void renderLightPillarVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    float centerX, float baseY, float centerZ,
+    float halfWidth,
+    float pillarHeight,
+    int shellCount,
+    int heightSlices,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
+    ps.pushPose();
+    ps.translate(centerX, baseY, centerZ);
+    Matrix4f m = ps.last().pose();
+    Vector3f viewDir = computeViewDir(m);
+
+    if (autoFlush) {
+      RenderSystem.enableDepthTest();
+      RenderSystem.enableBlend();
+      RenderSystem.defaultBlendFunc();
+      RenderSystem.disableCull();
+      RenderSystem.depthMask(false);
+    }
+
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    int shells = Math.max(4, shellCount + 1);
+    int slices = Math.max(8, heightSlices + 2);
+    int segs = 14;
+    int stride = segs + 1;
+
+    float[] cosA = new float[stride];
+    float[] sinA = new float[stride];
+    for (int ia = 0; ia <= segs; ia++) {
+      float a = (ia * Mth.TWO_PI) / segs;
+      cosA[ia] = Mth.cos(a);
+      sinA[ia] = Mth.sin(a);
+    }
+
+    float[] px = new float[(slices + 1) * stride];
+    float[] py = new float[(slices + 1) * stride];
+    float[] pz = new float[(slices + 1) * stride];
+    int[] col = new int[(slices + 1) * stride];
+
+    // Nested lighter-flame shells: inner hot core (s=0) -> mid plasma -> outer dissipated glow (s=shells-1)
+    for (int s = 0; s < shells; s++) {
+      float shellT = (float) s / (shells - 1);
+      if (shellT >= 0.99f) continue;
+
+      float shellRadiusScale = 0.34f + 0.88f * shellT;
+      float shellHeightScale = 0.62f + 0.44f * shellT;
+      float h = pillarHeight * shellHeightScale;
+
+      for (int iy = 0; iy <= slices; iy++) {
+        float v = (float) iy / slices;
+        float y = v * h;
+
+        // Lighter-flame teardrop profile: fuller bulb near base, tapering smoothly to a soft tip
+        float baseBulb = Mth.sin(Mth.clamp(v * 1.15f, 0.05f, 1.0f) * Mth.HALF_PI);
+        float tipTaper = (float) Math.pow(Math.max(0.0f, 1.0f - v), 0.62D);
+        float profileR = halfWidth * shellRadiusScale * (0.42f + 0.68f * baseBulb) * (0.12f + 0.88f * tipTaper);
+
+        // Gentle upward-licking flame sway
+        float lick = v * v * 0.024f * (0.4f + 0.6f * shellT);
+        float swayX = Mth.sin(timeSeconds * 4.4f - v * 5.2f) * lick;
+        float swayZ = Mth.cos(timeSeconds * 3.7f - v * 4.8f) * lick;
+        int row = iy * stride;
+
+        for (int ia = 0; ia <= segs; ia++) {
+          float nx = cosA[ia];
+          float nz = sinA[ia];
+          float ripple = 1.0f + 0.08f * Mth.sin(ia * 2.0f + timeSeconds * 4.0f - v * 6.0f);
+          float r = profileR * ripple;
+
+          int idx = row + ia;
+          px[idx] = swayX + nx * r;
+          py[idx] = y;
+          pz[idx] = swayZ + nz * r;
+
+          // Grazing-angle silhouette feathering (ndotv) so no hard vertical side edges ever show
+          float ndotv = Math.abs(nx * viewDir.x + nz * viewDir.z);
+          float edgeSoft = Mth.clamp((ndotv - 0.12f) * 1.65f, 0.0f, 1.0f);
+          edgeSoft = edgeSoft * (0.65f + 0.35f * edgeSoft);
+
+          int sampled = dictionary.sampleShellArgb(nx, v, nz, shellT, timeSeconds);
+          int a = Math.round(((sampled >>> 24) & 0xFF) * edgeSoft);
+          col[idx] = (sampled & 0x00FFFFFF) | (a << 24);
+        }
+      }
+
+      for (int iy = 0; iy < slices; iy++) {
+        int r0 = iy * stride;
+        int r1 = (iy + 1) * stride;
+        for (int ia = 0; ia < segs; ia++) {
+          int i00 = r0 + ia, i10 = i00 + 1;
+          int i01 = r1 + ia, i11 = i01 + 1;
+          int c00 = col[i00], c10 = col[i10], c11 = col[i11], c01 = col[i01];
+          if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
+
+          RawGeometry.vertex(vc, m, px[i00], py[i00], pz[i00], c00);
+          RawGeometry.vertex(vc, m, px[i10], py[i10], pz[i10], c10);
+          RawGeometry.vertex(vc, m, px[i11], py[i11], pz[i11], c11);
+          RawGeometry.vertex(vc, m, px[i01], py[i01], pz[i01], c01);
+        }
+      }
+    }
+
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+    ps.popPose();
+  }
+
+  private static void emitPillarWall(
+    VertexConsumer vc, Matrix4f m, float x0, float x1, float z0, float z1, float y0, float y1, int cBot, int cTop
+  ) {
+    RawGeometry.vertex(vc, m, x0, y0, z0, cBot);
+    RawGeometry.vertex(vc, m, x1, y0, z1, cBot);
+    RawGeometry.vertex(vc, m, x1, y1, z1, cTop);
+    RawGeometry.vertex(vc, m, x0, y1, z0, cTop);
+  }
+
+
+  public static void renderSpiralGalaxyVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    float centerX, float centerY, float centerZ,
+    float radiusX, float radiusZ,
+    float diskThickness,
+    int angularSegments,
+    int radialRings,
+    int shellCount,
+    int maxStarGrains,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
+    ps.pushPose();
+    ps.translate(centerX, centerY, centerZ);
+    Matrix4f m = ps.last().pose();
+    Vector3f viewDir = computeViewDir(m);
+
+    if (autoFlush) {
+      RenderSystem.enableDepthTest();
+      RenderSystem.enableBlend();
+      RenderSystem.defaultBlendFunc();
+      RenderSystem.disableCull();
+      RenderSystem.depthMask(false);
+    }
+
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    int segs = Math.max(64, angularSegments);
+    int rings = Math.max(12, radialRings);
+    int shells = Math.max(3, shellCount);
+    int stride = rings + 1;
+
+    float[] cosA = new float[segs + 1];
+    float[] sinA = new float[segs + 1];
+    float[] angArr = new float[segs + 1];
+    for (int ia = 0; ia <= segs; ia++) {
+      float a = (ia * Mth.TWO_PI) / segs;
+      angArr[ia] = a;
+      cosA[ia] = Mth.cos(a);
+      sinA[ia] = Mth.sin(a);
+    }
+
+    float[] gx = new float[(segs + 1) * stride];
+    float[] gy = new float[(segs + 1) * stride];
+    float[] gz = new float[(segs + 1) * stride];
+    int[] gcol = new int[(segs + 1) * stride];
+
+    float absVy = Math.abs(viewDir.y);
+    float topViewFactor = Mth.clamp((absVy - 0.14f) / 0.38f, 0.0f, 1.0f);
+    float sideViewFactor = 1.0f - Mth.clamp((absVy - 0.14f) / 0.48f, 0.0f, 1.0f);
+
+    if (topViewFactor > 0.01f) {
+      for (int s = 0; s < shells; s++) {
+        float shellT = (shells == 1) ? 0.0f : ((float) s / (shells - 1));
+        float ySign = (s == 0) ? 0.0f : (((s & 1) == 1) ? 1.0f : -1.0f);
+        float yOffset = ySign * diskThickness * (0.35f + 0.65f * shellT);
+
+        for (int ia = 0; ia <= segs; ia++) {
+          float c = cosA[ia], sn = sinA[ia], a = angArr[ia];
+          int row = ia * stride;
+          for (int ir = 0; ir <= rings; ir++) {
+            float rNorm = (float) ir / rings;
+            float fluidWave = Mth.sin(a * 2.0f + rNorm * 7.5f - timeSeconds * 2.2f) * (diskThickness * 0.24f * rNorm)
+                            + Mth.cos(a * 3.0f - rNorm * 5.0f + timeSeconds * 1.6f) * (diskThickness * 0.14f * rNorm);
+            int idx = row + ir;
+            gx[idx] = c * radiusX * rNorm;
+            gy[idx] = yOffset * (0.45f + 0.55f * (1.0f - rNorm)) + fluidWave;
+            gz[idx] = sn * radiusZ * rNorm;
+            int sampled = dictionary.sampleShellArgb(rNorm, ySign * shellT, a, shellT, timeSeconds);
+            gcol[idx] = (sampled & 0x00FFFFFF) | (Math.round(((sampled >>> 24) & 0xFF) * topViewFactor) << 24);
+          }
+        }
+
+        for (int ia = 0; ia < segs; ia++) {
+          int r0 = ia * stride, r1 = (ia + 1) * stride;
+          for (int ir = 0; ir < rings; ir++) {
+            int i00 = r0 + ir, i10 = r1 + ir, i11 = i10 + 1, i01 = i00 + 1;
+            int c00 = gcol[i00], c10 = gcol[i10], c11 = gcol[i11], c01 = gcol[i01];
+            if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
+            RawGeometry.vertex(vc, m, gx[i00], gy[i00], gz[i00], c00);
+            RawGeometry.vertex(vc, m, gx[i10], gy[i10], gz[i10], c10);
+            RawGeometry.vertex(vc, m, gx[i11], gy[i11], gz[i11], c11);
+            RawGeometry.vertex(vc, m, gx[i01], gy[i01], gz[i01], c01);
+          }
+        }
+      }
+    }
+
+    int coreRgb = dictionary.sampleShellArgb(0.05f, 0.0f, 0.0f, 0.0f, timeSeconds) & 0x00FFFFFF;
+    int armRgb = dictionary.sampleShellArgb(0.45f, 0.0f, timeSeconds * 0.52f, 0.0f, timeSeconds) & 0x00FFFFFF;
+    int dustRgb = com.genesiz.hexacreatecore.threedified.shaders.dictionaries.ShaderDictionary
+      .lerpArgb(0xFF000000 | armRgb, 0xFF1A0E30, 0.62f) & 0x00FFFFFF;
+
+    float spin = timeSeconds * 0.52f;
+    if (sideViewFactor > 0.02f) {
+      float bulgeR = Math.min(radiusX, radiusZ) * 0.44f;
+      float bulgeH = diskThickness * 1.55f;
+      for (int b = 1; b <= 3; b++) {
+        float bt = b / 3.0f;
+        int ba = Math.round(58.0f * (1.0f - bt * 0.62f) * sideViewFactor);
+        emitFeathered3DCube(vc, m, viewDir, 0.0f, 0.0f, 0.0f,
+          bulgeR * (0.45f + bt * 0.70f), bulgeH * (0.45f + bt * 0.70f), bulgeR * (0.45f + bt * 0.70f),
+          (ba << 24) | coreRgb);
+      }
+
+      for (int d = 1; d <= 3; d++) {
+        float dt = d / 3.0f;
+        float sx = radiusX * (0.60f + dt * 0.42f);
+        float sz = radiusZ * (0.60f + dt * 0.42f);
+        float sy = diskThickness * (0.28f + dt * 0.36f);
+        int diskA = Math.round(44.0f * (1.0f - dt * 0.60f) * sideViewFactor);
+        emitFeathered3DCube(vc, m, viewDir, 0.0f, 0.0f, 0.0f, sx, sy, sz, (diskA << 24) | armRgb);
+      }
+      int dustA = Math.round(48.0f * sideViewFactor);
+      emitFeathered3DCube(vc, m, viewDir, 0.0f, 0.0f, 0.0f, radiusX * 0.92f, diskThickness * 0.16f, radiusZ * 0.92f, (dustA << 24) | dustRgb);
+    }
+
+    int autoCount = Math.min(96, Math.max(40, Math.round((radiusX + radiusZ) * 15.0f)));
+    int starCount = (maxStarGrains >= 0) ? maxStarGrains : autoCount;
+    for (int i = 0; i < starCount; i++) {
+      float h1 = hashUnit(i * 73 + 11);
+      float h2 = hashUnit(i * 137 + 29);
+      float h3 = hashUnit(i * 251 + 53);
+      float h4 = hashUnit(i * 389 + 97);
+
+      float rNorm = 0.16f + 0.80f * (float) Math.sqrt(h1);
+      float twist = (float) Math.log(1.0D + rNorm * 8.2D) * 2.90f;
+      float theta = ((i & 3) * Mth.HALF_PI) - twist + spin + (h2 - 0.5f) * (0.52f + 0.44f * rNorm);
+
+      float sx = Mth.cos(theta) * radiusX * rNorm;
+      float sz = Mth.sin(theta) * radiusZ * rNorm;
+      float vertSpread = diskThickness * (0.65f + 0.85f * (1.0f - rNorm * 0.45f));
+      float sy = (h3 * 2.0f - 1.0f) * vertSpread
+               + Mth.sin(theta * 2.0f + rNorm * 7.5f - timeSeconds * 2.2f) * (diskThickness * 0.25f * rNorm);
+
+      boolean superBright = (h4 > 0.68f);
+      float halfCube = superBright ? (0.022f + 0.012f * h2) : (0.012f + 0.008f * h1);
+      int armColRgb = dictionary.sampleShellArgb(rNorm, 0.0f, theta, 0.0f, timeSeconds) & 0x00FFFFFF;
+      int grainRgb = superBright ? 0xFFFFFF : armColRgb;
+      int grainAlpha = superBright ? 255 : Math.round(190.0f + 62.0f * h4);
+
+      emitCubicStarGrain(vc, m, sx, sy, sz, halfCube, (grainAlpha << 24) | grainRgb);
+      if (superBright) {
+        emitCubicStarGrain(vc, m, sx, sy, sz, halfCube * 2.15f, (95 << 24) | armColRgb);
+      }
+    }
+
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+    ps.popPose();
+  }
+
+  private static void emitFeathered3DCube(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float cx, float cy, float cz, float hx, float hy, float hz, int argb
+  ) {
+    int baseA = (argb >>> 24) & 0xFF;
+    if (baseA <= 1) return;
+    int rgb = argb & 0x00FFFFFF;
+
+    emitSoftBoxFace(vc, m, viewDir, cx, cy + hy, cz, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, hx, 0.0f, 0.0f, 1.0f, hz, baseA, rgb);
+    emitSoftBoxFace(vc, m, viewDir, cx, cy - hy, cz, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, hx, 0.0f, 0.0f, -1.0f, hz, baseA, rgb);
+    emitSoftBoxFace(vc, m, viewDir, cx, cy, cz + hz, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, hx, 0.0f, 1.0f, 0.0f, hy, baseA, rgb);
+    emitSoftBoxFace(vc, m, viewDir, cx, cy, cz - hz, 0.0f, 0.0f, -1.0f, -1.0f, 0.0f, 0.0f, hx, 0.0f, 1.0f, 0.0f, hy, baseA, rgb);
+    emitSoftBoxFace(vc, m, viewDir, cx + hx, cy, cz, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, -1.0f, hz, 0.0f, 1.0f, 0.0f, hy, baseA, rgb);
+    emitSoftBoxFace(vc, m, viewDir, cx - hx, cy, cz, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, hz, 0.0f, 1.0f, 0.0f, hy, baseA, rgb);
+  }
+
+  private static void emitSoftBoxFace(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float fcx, float fcy, float fcz, float nx, float ny, float nz,
+    float ux, float uy, float uz, float hu,
+    float vx, float vy, float vz, float hv, int baseA, int rgb
+  ) {
+    float ndotv = Math.abs(nx * viewDir.x + ny * viewDir.y + nz * viewDir.z);
+    float feather = Mth.clamp((ndotv - 0.14f) * 1.45f, 0.0f, 1.0f);
+    int peakA = Math.round(baseA * feather * feather);
+    if (peakA <= 1) return;
+
+    int coreCol = (peakA << 24) | rgb;
+    int edgeCol = rgb;
+
+    float[] t = { -1.0f, -0.32f, 0.32f, 1.0f };
+    int[] w = { 0, 1, 1, 0 };
+    for (int iy = 0; iy < 3; iy++) {
+      for (int ix = 0; ix < 3; ix++) {
+        int c00 = (w[ix] != 0 && w[iy] != 0) ? coreCol : edgeCol;
+        int c10 = (w[ix + 1] != 0 && w[iy] != 0) ? coreCol : edgeCol;
+        int c11 = (w[ix + 1] != 0 && w[iy + 1] != 0) ? coreCol : edgeCol;
+        int c01 = (w[ix] != 0 && w[iy + 1] != 0) ? coreCol : edgeCol;
+        if (((c00 | c10 | c11 | c01) >>> 24) == 0) continue;
+
+        emitFaceGridVertex(vc, m, fcx, fcy, fcz, ux, uy, uz, t[ix] * hu, vx, vy, vz, t[iy] * hv, c00);
+        emitFaceGridVertex(vc, m, fcx, fcy, fcz, ux, uy, uz, t[ix + 1] * hu, vx, vy, vz, t[iy] * hv, c10);
+        emitFaceGridVertex(vc, m, fcx, fcy, fcz, ux, uy, uz, t[ix + 1] * hu, vx, vy, vz, t[iy + 1] * hv, c11);
+        emitFaceGridVertex(vc, m, fcx, fcy, fcz, ux, uy, uz, t[ix] * hu, vx, vy, vz, t[iy + 1] * hv, c01);
+      }
+    }
+  }
+
+  private static void emitFaceGridVertex(
+    VertexConsumer vc, Matrix4f m, float fcx, float fcy, float fcz,
+    float ux, float uy, float uz, float du,
+    float vx, float vy, float vz, float dv, int col
+  ) {
+    RawGeometry.vertex(vc, m, fcx + ux * du + vx * dv, fcy + uy * du + vy * dv, fcz + uz * du + vz * dv, col);
+  }
+
+  private static float hashUnit(int seed) {
+    int x = seed * 747796405 + 0xAC564B05;
+    x = ((x >>> ((x >>> 28) + 4)) ^ x) * 277803737;
+    x = (x >>> 22) ^ x;
+    return (x & 0x00FFFFFF) / (float) 0x01000000;
+  }
+
+  private static void emitCubicStarGrain(
+    VertexConsumer vc, Matrix4f m, float cx, float cy, float cz, float h, int col
+  ) {
+    float x0 = cx - h, x1 = cx + h;
+    float y0 = cy - h, y1 = cy + h;
+    float z0 = cz - h, z1 = cz + h;
+
+    // Top (+Y) & Bottom (-Y)
+    RawGeometry.vertex(vc, m, x0, y1, z0, col); RawGeometry.vertex(vc, m, x1, y1, z0, col);
+    RawGeometry.vertex(vc, m, x1, y1, z1, col); RawGeometry.vertex(vc, m, x0, y1, z1, col);
+    RawGeometry.vertex(vc, m, x0, y0, z1, col); RawGeometry.vertex(vc, m, x1, y0, z1, col);
+    RawGeometry.vertex(vc, m, x1, y0, z0, col); RawGeometry.vertex(vc, m, x0, y0, z0, col);
+
+    // Front (+Z) & Back (-Z)
+    RawGeometry.vertex(vc, m, x0, y0, z1, col); RawGeometry.vertex(vc, m, x1, y0, z1, col);
+    RawGeometry.vertex(vc, m, x1, y1, z1, col); RawGeometry.vertex(vc, m, x0, y1, z1, col);
+    RawGeometry.vertex(vc, m, x1, y0, z0, col); RawGeometry.vertex(vc, m, x0, y0, z0, col);
+    RawGeometry.vertex(vc, m, x0, y1, z0, col); RawGeometry.vertex(vc, m, x1, y1, z0, col);
+
+    // Right (+X) & Left (-X)
+    RawGeometry.vertex(vc, m, x1, y0, z1, col); RawGeometry.vertex(vc, m, x1, y0, z0, col);
+    RawGeometry.vertex(vc, m, x1, y1, z0, col); RawGeometry.vertex(vc, m, x1, y1, z1, col);
+    RawGeometry.vertex(vc, m, x0, y0, z0, col); RawGeometry.vertex(vc, m, x0, y0, z1, col);
+    RawGeometry.vertex(vc, m, x0, y1, z1, col); RawGeometry.vertex(vc, m, x0, y1, z0, col);
+  }
+
+
+
+
+  private static final float[] STAR_DIR_X = { 1, -1, 0,  0, 0,  0 };
+  private static final float[] STAR_DIR_Y = { 0,  0, 1, -1, 0,  0 };
+  private static final float[] STAR_DIR_Z = { 0,  0, 0,  0, 1, -1 };
+
+  public static void renderSixBranchStarVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    float centerX, float centerY, float centerZ,
+    float branchLength,
+    float baseRadius,
+    int shellCount,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
+    ps.pushPose();
+    ps.translate(centerX, centerY, centerZ);
+    Matrix4f m = ps.last().pose();
+    Vector3f viewDir = computeViewDir(m);
+
+    if (autoFlush) {
+      RenderSystem.enableDepthTest();
+      RenderSystem.enableBlend();
+      RenderSystem.defaultBlendFunc();
+      RenderSystem.disableCull();
+      RenderSystem.depthMask(false);
+    }
+
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    emitSixBranchStarVolume(vc, m, viewDir, 0.0f, 0.0f, 0.0f, branchLength, baseRadius, shellCount, 8, timeSeconds, dictionary);
+
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+    ps.popPose();
+  }
+
+  public static void emitSixBranchStarVolume(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float cx, float cy, float cz,
+    float branchLength, float baseRadius,
+    int shellCount, int radialSegs,
+    float timeSeconds, VolumetricDictionary dictionary
+  ) {
+    int shells = Math.max(2, shellCount);
+
+    for (int s = 0; s < shells; s++) {
+      float shellT = (float) s / (shells - 1);
+      if (shellT >= 0.99f) continue;
+
+      float pad = shellT * baseRadius * 0.28f;
+      float len = branchLength * (0.86f + 0.22f * shellT);
+      float wCore = baseRadius * 0.52f + pad;
+      float wStep1 = baseRadius * 0.40f + pad * 0.85f;
+      float wStep2 = baseRadius * 0.25f + pad * 0.70f;
+      float wTip = baseRadius * 0.13f + pad * 0.55f;
+
+      int cCore = dictionary.sampleShellArgb(0.0f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cStep1 = dictionary.sampleShellArgb(0.32f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cStep2 = dictionary.sampleShellArgb(0.64f, 0.0f, 0.0f, shellT, timeSeconds);
+      int cTip = dictionary.sampleShellArgb(0.92f, 0.0f, 0.0f, shellT, timeSeconds);
+
+      // 1) Compact Central Voxel Core Cube
+      emitVoxelStarBox(vc, m, viewDir, cx, cy, cz, wCore, wCore, wCore, cCore, shellT > 0.01f);
+
+      // 2) 6 Prominent Stepped Orthogonal Cubic Arms (+X, -X, +Y, -Y, +Z, -Z)
+      float d1Start = wCore;
+      float d1End = Math.max(d1Start + 0.004f, len * 0.44f);
+      float d2End = Math.max(d1End + 0.004f, len * 0.74f);
+      float d3End = Math.max(d2End + 0.004f, len);
+
+      for (int b = 0; b < 6; b++) {
+        float dx = STAR_DIR_X[b];
+        float dy = STAR_DIR_Y[b];
+        float dz = STAR_DIR_Z[b];
+
+        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d1Start, d1End, wStep1, cStep1, shellT > 0.01f);
+        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d1End, d2End, wStep2, cStep2, shellT > 0.01f);
+        emitVoxelArmSegment(vc, m, viewDir, cx, cy, cz, dx, dy, dz, d2End, d3End, wTip, cTip, shellT > 0.01f);
+      }
+    }
+  }
+
+  private static void emitVoxelArmSegment(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float cx, float cy, float cz,
+    float dx, float dy, float dz,
+    float dStart, float dEnd, float halfCross,
+    int col, boolean softenOuter
+  ) {
+    float mid = (dStart + dEnd) * 0.5f;
+    float halfAlong = (dEnd - dStart) * 0.5f;
+    float hx = (dx != 0.0f) ? halfAlong : halfCross;
+    float hy = (dy != 0.0f) ? halfAlong : halfCross;
+    float hz = (dz != 0.0f) ? halfAlong : halfCross;
+    emitVoxelStarBox(vc, m, viewDir, cx + dx * mid, cy + dy * mid, cz + dz * mid, hx, hy, hz, col, softenOuter);
+  }
+
+  private static void emitVoxelStarBox(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float cx, float cy, float cz, float hx, float hy, float hz,
+    int argb, boolean softenOuter
+  ) {
+    int baseA = (argb >>> 24) & 0xFF;
+    if (baseA <= 2) return;
+    int rgb = argb & 0x00FFFFFF;
+
+    float x0 = cx - hx, x1 = cx + hx;
+    float y0 = cy - hy, y1 = cy + hy;
+    float z0 = cz - hz, z1 = cz + hz;
+
+    emitVoxelFace(vc, m, viewDir, 0.0f, 1.0f, 0.0f, baseA, rgb, softenOuter, x0, y1, z0, x1, y1, z0, x1, y1, z1, x0, y1, z1);
+    emitVoxelFace(vc, m, viewDir, 0.0f, -1.0f, 0.0f, baseA, rgb, softenOuter, x0, y0, z1, x1, y0, z1, x1, y0, z0, x0, y0, z0);
+    emitVoxelFace(vc, m, viewDir, 0.0f, 0.0f, 1.0f, baseA, rgb, softenOuter, x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1);
+    emitVoxelFace(vc, m, viewDir, 0.0f, 0.0f, -1.0f, baseA, rgb, softenOuter, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0);
+    emitVoxelFace(vc, m, viewDir, 1.0f, 0.0f, 0.0f, baseA, rgb, softenOuter, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1);
+    emitVoxelFace(vc, m, viewDir, -1.0f, 0.0f, 0.0f, baseA, rgb, softenOuter, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0);
+  }
+
+  private static void emitVoxelFace(
+    VertexConsumer vc, Matrix4f m, Vector3f viewDir,
+    float nx, float ny, float nz, int baseA, int rgb, boolean softenOuter,
+    float x0, float y0, float z0, float x1, float y1, float z1,
+    float x2, float y2, float z2, float x3, float y3, float z3
+  ) {
+    float mult = 1.0f;
+    if (softenOuter) {
+      float ndotv = Math.abs(nx * viewDir.x + ny * viewDir.y + nz * viewDir.z);
+      mult = Mth.clamp((ndotv - 0.12f) * 1.45f, 0.0f, 1.0f);
+    }
+    int a = Math.round(baseA * mult);
+    if (a <= 2) return;
+    int col = (a << 24) | rgb;
+    RawGeometry.vertex(vc, m, x0, y0, z0, col);
+    RawGeometry.vertex(vc, m, x1, y1, z1, col);
+    RawGeometry.vertex(vc, m, x2, y2, z2, col);
+    RawGeometry.vertex(vc, m, x3, y3, z3, col);
+  }
+
+  public static void renderConstellationRayVolume(
+    PoseStack ps,
+    MultiBufferSource bufferSource,
+    float x0, float y0, float z0,
+    float x1, float y1, float z1,
+    float radius,
+    int shellCount,
+    int lengthSlices,
+    float timeSeconds,
+    VolumetricDictionary dictionary,
+    boolean autoFlush
+  ) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dz = z1 - z0;
+    float lenSq = dx * dx + dy * dy + dz * dz;
+    if (lenSq < 1.0e-5f) return;
+
+    float invLen = Mth.invSqrt(lenSq);
+    float dirX = dx * invLen, dirY = dy * invLen, dirZ = dz * invLen;
+
+    float refX = (Math.abs(dirY) < 0.9f) ? 0.0f : 1.0f;
+    float refY = (Math.abs(dirY) < 0.9f) ? 1.0f : 0.0f;
+    float uX = -dirZ * refY;
+    float uY = dirZ * refX;
+    float uZ = dirX * refY - dirY * refX;
+    float uInv = Mth.invSqrt(Math.max(1.0e-8f, uX * uX + uY * uY + uZ * uZ));
+    uX *= uInv; uY *= uInv; uZ *= uInv;
+    float vX = dirY * uZ - dirZ * uY;
+    float vY = dirZ * uX - dirX * uZ;
+    float vZ = dirX * uY - dirY * uX;
+
+    Matrix4f m = ps.last().pose();
+    org.joml.Vector4f midWorld = new org.joml.Vector4f((x0 + x1) * 0.5f, (y0 + y1) * 0.5f, (z0 + z1) * 0.5f, 1.0f).mul(m);
+    float toCamLenSq = midWorld.x * midWorld.x + midWorld.y * midWorld.y + midWorld.z * midWorld.z;
+    float vxCam, vyCam, vzCam;
+    if (toCamLenSq > 1.0e-6f) {
+      float invCam = Mth.invSqrt(toCamLenSq);
+      vxCam = -midWorld.x * invCam;
+      vyCam = -midWorld.y * invCam;
+      vzCam = -midWorld.z * invCam;
+    } else {
+      Vector3f fallback = computeViewDir(m);
+      vxCam = fallback.x;
+      vyCam = fallback.y;
+      vzCam = fallback.z;
+    }
+
+    if (autoFlush) {
+      RenderSystem.enableDepthTest();
+      RenderSystem.enableBlend();
+      RenderSystem.defaultBlendFunc();
+      RenderSystem.disableCull();
+      RenderSystem.depthMask(false);
+    }
+
+    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.DIALOGUE_SOLID);
+    int shells = Math.max(3, shellCount);
+    int slices = Math.max(4, lengthSlices);
+    int segs = 12;
+    float stepAngle = Mth.TWO_PI / segs;
+    float cosStep = Mth.cos(stepAngle);
+    float sinStep = Mth.sin(stepAngle);
+
+    for (int s = 0; s < shells; s++) {
+      float shellT = (float) s / (shells - 1);
+      if (shellT >= 0.99f) continue;
+      float r = radius * (0.32f + 0.78f * shellT);
+
+      for (int il = 0; il < slices; il++) {
+        float t0 = (float) il / slices;
+        float t1 = (float) (il + 1) / slices;
+        float bx0 = x0 + dx * t0, by0 = y0 + dy * t0, bz0 = z0 + dz * t0;
+        float bx1 = x0 + dx * t1, by1 = y0 + dy * t1, bz1 = z0 + dz * t1;
+
+        int rawC0 = dictionary.sampleShellArgb(t0, 0.0f, 0.0f, shellT, timeSeconds);
+        int rawC1 = dictionary.sampleShellArgb(t1, 0.0f, 0.0f, shellT, timeSeconds);
+
+        float c0 = 1.0f;
+        float s0 = 0.0f;
+        for (int ia = 0; ia < segs; ia++) {
+          float c1 = c0 * cosStep - s0 * sinStep;
+          float s1 = s0 * cosStep + c0 * sinStep;
+
+          float nx0 = uX * c0 + vX * s0;
+          float ny0 = uY * c0 + vY * s0;
+          float nz0 = uZ * c0 + vZ * s0;
+          float nx1 = uX * c1 + vX * s1;
+          float ny1 = uY * c1 + vY * s1;
+          float nz1 = uZ * c1 + vZ * s1;
+
+          c0 = c1;
+          s0 = s1;
+
+          float ndotv = Math.abs(((nx0 + nx1) * 0.5f) * vxCam + ((ny0 + ny1) * 0.5f) * vyCam + ((nz0 + nz1) * 0.5f) * vzCam);
+          float edgeSoft = Mth.clamp((ndotv - 0.12f) * 1.55f, 0.0f, 1.0f);
+          if (edgeSoft <= 0.02f) continue;
+
+          int cStart = applyAlphaScale(rawC0, edgeSoft);
+          int cEnd = applyAlphaScale(rawC1, edgeSoft);
+
+          RawGeometry.vertex(vc, m, bx0 + nx0 * r, by0 + ny0 * r, bz0 + nz0 * r, cStart);
+          RawGeometry.vertex(vc, m, bx0 + nx1 * r, by0 + ny1 * r, bz0 + nz1 * r, cStart);
+          RawGeometry.vertex(vc, m, bx1 + nx1 * r, by1 + ny1 * r, bz1 + nz1 * r, cEnd);
+          RawGeometry.vertex(vc, m, bx1 + nx0 * r, by1 + ny0 * r, bz1 + nz0 * r, cEnd);
+        }
+      }
+    }
+
+    if (autoFlush) {
+      if (bufferSource instanceof MultiBufferSource.BufferSource bs) {
+        bs.endBatch(RawGeometry.DIALOGUE_SOLID);
+      }
+      RenderSystem.depthMask(true);
+      RenderSystem.enableCull();
+    }
+  }
+
+  private static int applyAlphaScale(int argb, float mult) {
+    int a = Math.round(((argb >>> 24) & 0xFF) * mult);
+    return (a << 24) | (argb & 0x00FFFFFF);
+  }
+
+
 }

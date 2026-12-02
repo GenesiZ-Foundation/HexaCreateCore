@@ -79,7 +79,10 @@ public final class LeafPatchSwayHook {
   private static final Map<Long, CachedChunkPatches> CHUNK_CACHE = new HashMap<>(128);
   private static volatile LongSet suppressedLeafBlocks = LongSets.EMPTY_SET;
   private static LongSet dirtySections = new LongOpenHashSet();
+
   private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet();
+  private static final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap DELAYED_DIRTY_SECTIONS =
+  new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(64);
 
   private static ClientLevel cachedLevel = null;
   private static double lastEvalX = Double.NaN;
@@ -120,6 +123,20 @@ public final class LeafPatchSwayHook {
   }
 
   private static void flushPendingSectionRebuilds(int maxPerFrame) {
+    if (!DELAYED_DIRTY_SECTIONS.isEmpty()) {
+      var delayedIt = DELAYED_DIRTY_SECTIONS.long2IntEntrySet().fastIterator();
+      while (delayedIt.hasNext()) {
+        var entry = delayedIt.next();
+        int timer = entry.getIntValue() - 1;
+        if (timer <= 0) {
+          PENDING_DIRTY_SECTIONS.add(entry.getLongKey());
+          delayedIt.remove();
+        } else {
+          entry.setValue(timer);
+        }
+      }
+    }
+
     if (PENDING_DIRTY_SECTIONS.isEmpty()) return;
     var it = PENDING_DIRTY_SECTIONS.iterator();
     int rebuilt = 0;
@@ -132,11 +149,25 @@ public final class LeafPatchSwayHook {
   }
 
   public static void invalidateChunk(int cx, int cz) {
+    removeCachedChunk(cx, cz);
+    removeCachedChunk(cx - 1, cz);
+    removeCachedChunk(cx + 1, cz);
+    removeCachedChunk(cx, cz - 1);
+    removeCachedChunk(cx, cz + 1);
+    lastEvalX = Double.NaN;
+  }
+
+  private static void removeCachedChunk(int cx, int cz) {
     long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
     CachedChunkPatches removed = CHUNK_CACHE.remove(key);
     if (removed != null) {
+      for (LeafPatchMesh patch : removed.patches) {
+        for (long sec : patch.uniqueSections) {
+          PENDING_DIRTY_SECTIONS.add(sec);
+          DELAYED_DIRTY_SECTIONS.put(sec, 12);
+        }
+      }
       removed.close();
-      lastEvalX = Double.NaN;
     }
   }
 
@@ -150,6 +181,7 @@ public final class LeafPatchSwayHook {
     suppressedLeafBlocks = LongSets.EMPTY_SET;
     dirtySections.clear();
     PENDING_DIRTY_SECTIONS.clear();
+    DELAYED_DIRTY_SECTIONS.clear();
     cachedLevel = null;
     lastEvalX = Double.NaN;
     lastLookX = Float.NaN;
@@ -347,6 +379,28 @@ public final class LeafPatchSwayHook {
     }
   }
 
+  private static void addBlockAndBorderSections(long packed, LongOpenHashSet outSections) {
+    int bx = BlockPos.getX(packed);
+    int by = BlockPos.getY(packed);
+    int bz = BlockPos.getZ(packed);
+    int sx = bx >> 4;
+    int sy = by >> 4;
+    int sz = bz >> 4;
+    outSections.add(SectionPos.asLong(sx, sy, sz));
+
+    int lx = bx & 15;
+    int ly = by & 15;
+    int lz = bz & 15;
+    if (lx == 0) outSections.add(SectionPos.asLong(sx - 1, sy, sz));
+    else if (lx == 15) outSections.add(SectionPos.asLong(sx + 1, sy, sz));
+
+    if (ly == 0) outSections.add(SectionPos.asLong(sx, sy - 1, sz));
+    else if (ly == 15) outSections.add(SectionPos.asLong(sx, sy + 1, sz));
+
+    if (lz == 0) outSections.add(SectionPos.asLong(sx, sy, sz - 1));
+    else if (lz == 15) outSections.add(SectionPos.asLong(sx, sy, sz + 1));
+  }
+
   private static void updateActivePatchesAndSuppressedSet(
     int centerChunkX, int centerChunkZ, int chunkRadius,
     double camX, double camY, double camZ,
@@ -406,14 +460,35 @@ public final class LeafPatchSwayHook {
 
     LongSet prevSuppressed = suppressedLeafBlocks;
     if (!nextSuppressed.equals(prevSuppressed)) {
+      LongOpenHashSet changedSections = new LongOpenHashSet(16);
+
+      // Find sections of newly suppressed leaf blocks (even if another patch in that section was already active)
+      var nextIt = nextSuppressed.iterator();
+      while (nextIt.hasNext()) {
+        long packed = nextIt.nextLong();
+        if (!prevSuppressed.contains(packed)) {
+          addBlockAndBorderSections(packed, changedSections);
+        }
+      }
+
+      // Find sections of newly restored leaf blocks
+      var prevIt = prevSuppressed.iterator();
+      while (prevIt.hasNext()) {
+        long packed = prevIt.nextLong();
+        if (!nextSuppressed.contains(packed)) {
+          addBlockAndBorderSections(packed, changedSections);
+        }
+      }
+
       suppressedLeafBlocks = nextSuppressed;
-      for (long sec : nextSections) {
-        if (!dirtySections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
-      }
-      for (long sec : dirtySections) {
-        if (!nextSections.contains(sec)) PENDING_DIRTY_SECTIONS.add(sec);
-      }
       dirtySections = nextSections;
+
+      var secIt = changedSections.iterator();
+      while (secIt.hasNext()) {
+        long sec = secIt.nextLong();
+        PENDING_DIRTY_SECTIONS.add(sec);
+        DELAYED_DIRTY_SECTIONS.put(sec, 12);
+      }
     }
   }
 
@@ -810,9 +885,28 @@ public final class LeafPatchSwayHook {
   }
 
   private static long[] extractUniqueSections(long[] packedBlocks) {
-    LongOpenHashSet secSet = new LongOpenHashSet(4);
+    LongOpenHashSet secSet = new LongOpenHashSet(8);
     for (int i = 0; i < packedBlocks.length; i++) {
-      secSet.add(SectionPos.blockToSection(packedBlocks[i]));
+      long packed = packedBlocks[i];
+      int bx = BlockPos.getX(packed);
+      int by = BlockPos.getY(packed);
+      int bz = BlockPos.getZ(packed);
+      int sx = bx >> 4;
+      int sy = by >> 4;
+      int sz = bz >> 4;
+      secSet.add(SectionPos.asLong(sx, sy, sz));
+
+      int lx = bx & 15;
+      int ly = by & 15;
+      int lz = bz & 15;
+      if (lx == 0) secSet.add(SectionPos.asLong(sx - 1, sy, sz));
+      else if (lx == 15) secSet.add(SectionPos.asLong(sx + 1, sy, sz));
+
+      if (ly == 0) secSet.add(SectionPos.asLong(sx, sy - 1, sz));
+      else if (ly == 15) secSet.add(SectionPos.asLong(sx, sy + 1, sz));
+
+      if (lz == 0) secSet.add(SectionPos.asLong(sx, sy, sz - 1));
+      else if (lz == 15) secSet.add(SectionPos.asLong(sx, sy, sz + 1));
     }
     return secSet.toLongArray();
   }

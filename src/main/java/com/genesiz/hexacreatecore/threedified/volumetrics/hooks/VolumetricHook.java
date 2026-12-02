@@ -173,5 +173,84 @@ public final class VolumetricHook {
     );
   }
 
+  public void renderSolarCube(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float coreHalf, float coronaThickness, int coronaShells,
+    float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderSolarCubeVolume(
+      poseStack, bufferSource,
+      centerX, centerY, centerZ,
+      coreHalf, coronaThickness, coronaShells,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public void renderLightPillar(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float halfWidth, float pillarHeight,
+    int shellCount, int heightSlices,
+    float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderLightPillarVolume(
+      poseStack, bufferSource,
+      centerX, centerY, centerZ,
+      halfWidth, pillarHeight,
+      shellCount, heightSlices,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  private int maxStars = -1;
+
+  public VolumetricHook maxStars(int maxStars) {
+    this.maxStars = maxStars;
+    return this;
+  }
+
+  public void renderSpiralGalaxy(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float radiusX, float radiusZ, float diskThickness,
+    int angularSegments, int radialRings, int shellCount,
+    float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderSpiralGalaxyVolume(
+      poseStack, bufferSource,
+      centerX, centerY, centerZ,
+      radiusX, radiusZ, diskThickness,
+      angularSegments, radialRings, shellCount,
+      maxStars, timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public void renderSixBranchStar(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float branchLength, float baseRadius, int shellCount,
+    float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderSixBranchStarVolume(
+      poseStack, bufferSource,
+      centerX, centerY, centerZ,
+      branchLength, baseRadius, shellCount,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+  public void renderConstellationRay(
+    PoseStack poseStack, MultiBufferSource bufferSource,
+    float x0, float y0, float z0,
+    float x1, float y1, float z1,
+    float radius, int shellCount, int lengthSlices,
+    float timeSeconds
+  ) {
+    UnifiedVolumetricEngine.renderConstellationRayVolume(
+      poseStack, bufferSource,
+      x0, y0, z0, x1, y1, z1,
+      radius, shellCount, lengthSlices,
+      timeSeconds, dictionary, autoFlush
+    );
+  }
+
+
 }
 

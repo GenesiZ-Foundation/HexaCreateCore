@@ -13,11 +13,18 @@ version="${mod_version}" #mandatory
 
 displayName="${mod_name}" #mandatory
 
+logoFile="icon.png"
+
 authors="5p3c7r4l"
 
 description='''
-Example mod description.
+-- Core Mod of the HexaCreate Modpack --
+Environment, Combat, Crafts, Mechanics, World Overhaul and More!
+Dive into a fully custom sandbox experience and expand your Creativity!
 '''
+
+[modproperties.${mod_id}]
+"sodium:config_api_user" = "com.genesiz.hexacreatecore.threedified.ambiance.HexaCreateSodiumConfigEntryPoint"
 
 [[mixins]]
 config="${mod_id}.mixins.json"

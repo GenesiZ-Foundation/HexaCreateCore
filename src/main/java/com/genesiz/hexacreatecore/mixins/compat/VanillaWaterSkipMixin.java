@@ -17,7 +17,7 @@ public abstract class VanillaWaterSkipMixin {
 
   @Inject(method = "isEmpty", at = @At("HEAD"), cancellable = true)
   private void hexacreatecore$skipStaticTidalWater(CallbackInfoReturnable<Boolean> cir) {
-    if (this.is(FluidTags.WATER) && WaterTideSurfaceHook.isCurrentThreadWaterSuppressed()) {
+    if (this.is(FluidTags.WATER) && WaterTideSurfaceHook.checkAndNotifyThreadWaterSuppressed()) {
       cir.setReturnValue(true);
     }
   }

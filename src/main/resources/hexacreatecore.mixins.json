@@ -21,16 +21,22 @@
     "ItemPropertiesMixin",
     "HumanoidModelMixin",
     "compat.SodiumConfigBuilderMixin",
+    "compat.VanillaWaterSkipMixin",
+    "compat.SodiumFluidAlphaMixin",
+    "compat.SodiumTranslucentWaterCullMixin",
     "compat.AstralEffectThreedifierMixin",
     "compat.AstralTileLodMixin",
     "compat.ClientTickGuardMixin",
     "compat.AstemirModelLoaderMixin",
     "compat.VideoSettingsAmbianceMixin",
-    "compat.SodiumOptionsAmbianceMixin",
     "compat.VanillaLeafSkipMixin",
     "compat.MutableBlockPosMixin",
     "compat.ClientBlockChangeAmbianceMixin",
-    "compat.VanillaWaterSkipMixin"
+    "compat.AstralLumenArrayMixin$SuppressArrayParticleSpamMixin",
+    "compat.AstralLumenArrayMixin$ReplaceArrayVisualsMixin",
+    "compat.AstralAttunementAltarMixin",
+    "compat.AstralItemAttunementMixin",
+    "compat.AstralWorldConstellationMixin"
   ],
   "injectors": {
     "defaultRequire": 1

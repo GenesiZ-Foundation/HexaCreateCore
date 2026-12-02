@@ -25,9 +25,7 @@ import java.util.Map;
 public final class GrassWindSurfaceHook {
 
   private static final int CHUNK_SIZE = 16;
-  private static final float MAX_DIST = 44.0f;
-  private static final float MAX_DIST_SQ = MAX_DIST * MAX_DIST;
-  private static final double WIND_ANGLE = 0.58; // Matches Overworld prevailing wind direction
+  private static final double WIND_ANGLE = 0.58;
 
   private static final Map<Long, CachedGrassChunk> CHUNKS = new HashMap<>(128);
   private static ClientLevel cachedLevel = null;
@@ -37,6 +35,11 @@ public final class GrassWindSurfaceHook {
   public static void clear() {
     CHUNKS.clear();
     cachedLevel = null;
+  }
+
+  public static void invalidateChunk(int chunkX, int chunkZ) {
+    long key = (((long) chunkX) << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    CHUNKS.remove(key);
   }
 
   public static void render(
@@ -52,7 +55,6 @@ public final class GrassWindSurfaceHook {
       return;
     }
     float maxDistSq = maxDist * maxDist;
-    float farMergeSq = (maxDist * 0.45f) * (maxDist * 0.45f);
 
     if (level != cachedLevel) {
       CHUNKS.clear();
@@ -61,6 +63,7 @@ public final class GrassWindSurfaceHook {
     if (CHUNKS.size() > 256) {
       CHUNKS.clear();
     }
+
     float windTime = timeSeconds;
     if (level.isRaining()) windTime *= 1.35f;
     if (level.isThundering()) windTime *= 1.25f;
@@ -77,7 +80,7 @@ public final class GrassWindSurfaceHook {
     float fwdX = look.x * invLookHoriz;
     float fwdZ = look.z * invLookHoriz;
 
-    int buildBudget = 4;
+    int buildBudget = 6;
     boolean anyRendered = false;
     Matrix4f mat = poseStack.last().pose();
     VertexConsumer vc = null;
@@ -90,8 +93,8 @@ public final class GrassWindSurfaceHook {
         int cx = centerChunkX + dx;
         float chunkRelX = (cx * CHUNK_SIZE + 8.0f) - (float) camPos.x;
         float chunkDistSq = chunkRelX * chunkRelX + chunkRelZ * chunkRelZ;
-        if (chunkDistSq > (maxDist + 12.0f) * (maxDist + 12.0f)) continue;
-        if (checkCone && chunkDistSq > 324.0f) {
+        if (chunkDistSq > (maxDist + 16.0f) * (maxDist + 16.0f)) continue;
+        if (checkCone && chunkDistSq > 400.0f) {
           float dot = chunkRelX * fwdX + chunkRelZ * fwdZ;
           if (dot < 0.0f && (dot * dot) > (0.28f * chunkDistSq)) continue;
         }
@@ -130,14 +133,13 @@ public final class GrassWindSurfaceHook {
 
           float x0 = (float) (wx - camPos.x);
           float z0 = (float) (wz - camPos.z);
-          float dSq = x0 * x0 + z0 * z0;
+          float cxRel = x0 + 0.5f;
+          float czRel = z0 + 0.5f;
+          float dSq = cxRel * cxRel + czRel * czRel;
           if (dSq >= maxDistSq) continue;
 
-          boolean farMerge = dSq > farMergeSq;
-          if (farMerge && (((lx & 1) != 0) || ((lz & 1) != 0))) continue;
-
           float yTop = (float) ((wy + 1) - camPos.y) + 0.008f;
-          if (Math.abs(yTop) > 28.0f) continue;
+          if (Math.abs(yTop) > 32.0f) continue;
 
           float radialT = Mth.sqrt(dSq) / maxDist;
           int col = dict.sampleArgb(wx + 0.5f, wz + 0.5f, WIND_ANGLE, radialT, windTime);
@@ -145,9 +147,8 @@ public final class GrassWindSurfaceHook {
           if (halfAlpha == 0) continue;
           col = (col & 0x00FFFFFF) | (halfAlpha << 24);
 
-          float span = farMerge ? 2.0f : 1.0f;
-          float x1 = x0 + span;
-          float z1 = z0 + span;
+          float x1 = x0 + 1.0f;
+          float z1 = z0 + 1.0f;
           RawGeometry.vertex(vc, mat, x1, yTop, z1, col);
           RawGeometry.vertex(vc, mat, x0, yTop, z1, col);
           RawGeometry.vertex(vc, mat, x0, yTop, z0, col);
