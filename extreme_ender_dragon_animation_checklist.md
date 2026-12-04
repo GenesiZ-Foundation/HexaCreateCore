@@ -9,6 +9,7 @@
 - `end_roar` -> Phase 2 entrance roar (`safi_roar`)
 - `double_wing_hit` -> Replaces `double_claw`
 - `shield_stomp` -> Replaces `forward_stomp`
+- `wing_crash_right` -> Replaces `wing_flap_right`
 
 ### Other Existing Animations (Useful Across Phases 1–3)
 - `neutral_fly`
@@ -56,5 +57,3 @@
 - **Phase 3 Thresholds & Desperation:** 20% HP and 7% HP island-fire nova animations, plus 1% HP desperation sequence (upward fireballs, dual 360° laser sweeps, blackhole collapse with star lasers, and final breath/laser)
 
 ### Phase 2 To be Wired
-- `wing_flap_forward` 2.75s — Quick forward wing buffet pushing close players back
-- `wing_crash_right` 2.75s — Right wing drag on the ground which will trigger effects on the right

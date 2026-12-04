@@ -74,15 +74,78 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
       ))
     )),
     new Page("Water & Tides", List.of(
-      new Group("Tides & Player Wake", List.of(
-        new Slider("tide_radius", "Water Tide Distance",
-          "Controls how far around the player water surfaces simulate lunar tides and shoreline waves (0 disables tides).",
-          MEDIUM, 0, 512, 8, 64,
-          AmbianceClientSettings::getTideRadiusMeters, AmbianceClientSettings::setTideRadiusMeters, AmbianceClientSettings::formatRadiusLabel),
-        new Slider("player_wake", "Player Wake Interaction",
-          "Scales how strongly player movement creates water ripples, scatters dust, and bends nearby foliage.",
-          LOW, 0, 200, 10, 100,
-          AmbianceClientSettings::getPlayerWakePercent, AmbianceClientSettings::setPlayerWakePercent, AmbianceClientSettings::formatWakeLabel)
+      new Group("Tides & Wave Features",
+        List.of(
+          new Toggle("coastal_waves_enabled", "Coastal Waves & Beach Swash",
+            "Simulates breaking coastal swells that split into smaller white-foam shore waves.",
+            MEDIUM, true,
+            AmbianceClientSettings::isCoastalWavesEnabled, AmbianceClientSettings::setCoastalWavesEnabled),
+          new Toggle("beach_backwash_enabled", "Beach Backwash Water Film",
+            "Leaves a thin layer of water behind coastal wakes on sand that slowly retracts back to sea.",
+            LOW, true,
+            AmbianceClientSettings::isBeachBackwashEnabled, AmbianceClientSettings::setBeachBackwashEnabled),
+          new Toggle("deep_tide_enabled", "Deep Water Tide Oscillation",
+            "Animates rolling sub-voxel height swells across deep water beyond the shoreline.",
+            HIGH, true,
+            AmbianceClientSettings::isDeepTideEnabled, AmbianceClientSettings::setDeepTideEnabled),
+          new Toggle("splash_droplets_enabled", "3D Splash Droplets",
+            "Spawns physical 3D water droplets in the air when players, boats, or mobs splash into water.",
+            LOW, true,
+            AmbianceClientSettings::isSplashDropletsEnabled, AmbianceClientSettings::setSplashDropletsEnabled)
+        ),
+        List.of(
+          new Slider("tide_radius", "Water Tide Distance",
+            "Controls how far around the player water surfaces simulate volumetric tides and waves (0 disables tides).",
+            MEDIUM, 0, 512, 8, 64,
+            AmbianceClientSettings::getTideRadiusMeters, AmbianceClientSettings::setTideRadiusMeters, AmbianceClientSettings::formatRadiusLabel),
+          new Slider("player_wake", "Player & Entity Wake Strength",
+            "Scales how strongly movement creates water ripples, scatters dust, and bends nearby foliage.",
+            LOW, 0, 200, 10, 100,
+            AmbianceClientSettings::getPlayerWakePercent, AmbianceClientSettings::setPlayerWakePercent, AmbianceClientSettings::formatWakeLabel)
+        )
+      ),
+      new Group("Voxel Water Performance", List.of(
+        new Slider("water_detail_dist", "Voxel Wave Detail Distance",
+          "Distance around the player where active waves render full 16x16 sub-voxel meshes before switching to merged quads.",
+          HIGH, 8, 96, 4, 42,
+          AmbianceClientSettings::getWaterDetailDistMeters, AmbianceClientSettings::setWaterDetailDistMeters, AmbianceClientSettings::formatRadiusLabel),
+        new Slider("entity_wake_dist", "Entity Wake Distance",
+          "Maximum distance around the player where entities, boats, and mobs generate water wakes.",
+          MEDIUM, 0, 64, 4, 20,
+          AmbianceClientSettings::getEntityWakeDistMeters, AmbianceClientSettings::setEntityWakeDistMeters, AmbianceClientSettings::formatRadiusLabel),
+        new Slider("max_coastal_waves", "Max Active Coastal Waves",
+          "Caps simultaneous near-shore swells and breaking shore waves simulated around the player.",
+          HIGH, 0, 24, 2, 10,
+          AmbianceClientSettings::getMaxCoastalWaves, AmbianceClientSettings::setMaxCoastalWaves, AmbianceClientSettings::formatCoastalWavesLabel),
+        new Slider("coastal_spawn_radius", "Coastal Wave Spawn Radius",
+          "Radius around the player where new coastal swells can form along shallow shelves.",
+          MEDIUM, 16, 64, 4, 36,
+          AmbianceClientSettings::getCoastalSpawnRadiusMeters, AmbianceClientSettings::setCoastalSpawnRadiusMeters, AmbianceClientSettings::formatRadiusLabel),
+        new Slider("max_swash_reach", "Max Beach Swash Reach",
+          "Maximum distance in blocks that coastal wave wakes can wash onto dry beaches (requires chunk reload for higher values).",
+          LOW, 0, 6, 1, 6,
+          AmbianceClientSettings::getMaxSwashReachBlocks, AmbianceClientSettings::setMaxSwashReachBlocks, AmbianceClientSettings::formatSwashReachLabel),
+        new Slider("shore_split_max", "Shore Wave Split Complexity",
+          "Maximum number of smaller breaking waves each coastal swell can split into upon hitting the shore.",
+          LOW, 1, 3, 1, 3,
+          AmbianceClientSettings::getShoreWaveMaxSplit, AmbianceClientSettings::setShoreWaveMaxSplit, AmbianceClientSettings::formatShoreSplitLabel),
+        new Slider("water_sim_tps", "Water Simulation Tick Rate",
+          "Controls how many times per second the 2D voxel wave physics advances (lower values reduce CPU usage).",
+          MEDIUM, 10, 20, 5, 20,
+          AmbianceClientSettings::getWaterSimTps, AmbianceClientSettings::setWaterSimTps, AmbianceClientSettings::formatTpsLabel),
+        new Slider("calm_merge_size", "Calm Patch Merge Size",
+          "Maximum block span merged into a single quad across calm or uniform tide water.",
+          LOW, 4, 16, 4, 16,
+          AmbianceClientSettings::getCalmPatchMergeSize, AmbianceClientSettings::setCalmPatchMergeSize, AmbianceClientSettings::formatMergeSizeLabel),
+        new Slider("deep_wave_speed", "Ocean Wave Speed",
+          "Scales the travel speed of deep ocean swells and coastal waves.",
+          LOW, 25, 250, 5, 100,
+          AmbianceClientSettings::getDeepWaveSpeedPercent, AmbianceClientSettings::setDeepWaveSpeedPercent, AmbianceClientSettings::formatWaveSpeedLabel),
+        new Slider("deep_wave_amplitude", "Ocean Wave Amplitude",
+          "Scales the vertical height of deep ocean swells and shore run-up.",
+          LOW, 25, 250, 5, 100,
+          AmbianceClientSettings::getDeepWaveAmplitudePercent, AmbianceClientSettings::setDeepWaveAmplitudePercent, AmbianceClientSettings::formatWaveAmplitudeLabel)
+
       ))
     )),
     new Page("Foliage & Wind", List.of(
@@ -165,7 +228,6 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
       ))
     ))
   );
-
   @Override
   public void registerConfigLate(ConfigBuilder builder) {
     var mod = builder.registerOwnModOptions().setName("HexaCreate").setNonTintedIcon(ICON);
@@ -193,7 +255,6 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
             .setValueFormatter(v -> Component.literal(s.fmt().apply(v)))
             .setBinding(s.set()::accept, s.get()::getAsInt));
         }
-
         for (var a : group.actions()) {
           final ActionState[] state = { ActionState.READY };
           groupBuilder.addOption(builder.createEnumOption(ResourceLocation.fromNamespaceAndPath("hexacreatecore", a.id()), ActionState.class)
@@ -213,11 +274,9 @@ public final class HexaCreateSodiumConfigEntryPoint implements ConfigEntryPoint 
             })
             .setBinding(v -> {}, () -> state[0]));
         }
-
         pageBuilder.addOptionGroup(groupBuilder);
       }
       mod.addPage(pageBuilder);
     }
   }
 }
-

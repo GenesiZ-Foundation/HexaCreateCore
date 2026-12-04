@@ -1,6 +1,6 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
-import com.genesiz.hexacreatecore.threedified.shaders.hooks.WaterTideSurfaceHook;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVolumetricHook;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.sugar.Local;
@@ -11,11 +11,17 @@ import net.caffeinemc.mods.sodium.client.render.chunk.region.RenderRegion;
 import net.caffeinemc.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Pseudo;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
+
+import java.util.WeakHashMap;
 
 @Pseudo
 @Mixin(value = DefaultChunkRenderer.class, remap = false)
 public abstract class SodiumTranslucentWaterCullMixin {
+
+  @Unique
+  private static final WeakHashMap<MultiDrawBatch, Integer> HEXACREATECORE$BATCH_REVISIONS = new WeakHashMap<>();
 
   @WrapOperation(
       method = "render(Lnet/caffeinemc/mods/sodium/client/render/chunk/ChunkRenderMatrices;Lnet/caffeinemc/mods/sodium/client/gl/device/CommandList;Lnet/caffeinemc/mods/sodium/client/render/chunk/lists/ChunkRenderListIterable;Lnet/caffeinemc/mods/sodium/client/render/chunk/terrain/TerrainRenderPass;Lnet/caffeinemc/mods/sodium/client/render/viewport/CameraTransform;Z)V",
@@ -30,8 +36,13 @@ public abstract class SodiumTranslucentWaterCullMixin {
       TerrainRenderPass pass,
       Operation<MultiDrawBatch> original) {
     MultiDrawBatch batch = original.call(region, pass);
-    if (batch != null && pass.isTranslucent() && WaterTideSurfaceHook.hasActiveRenderedSections()) {
-      batch.clear();
+    if (batch != null && pass.isTranslucent()) {
+      int rev = WaterTideVolumetricHook.getActiveSectionRevision();
+      Integer prev = HEXACREATECORE$BATCH_REVISIONS.get(batch);
+      if (prev == null || prev != rev) {
+        HEXACREATECORE$BATCH_REVISIONS.put(batch, rev);
+        batch.clear();
+      }
     }
     return batch;
   }
@@ -62,7 +73,7 @@ public abstract class SodiumTranslucentWaterCullMixin {
       int sectionX = region.getChunkX() + LocalSectionIndex.unpackX(sectionIdx);
       int sectionY = region.getChunkY() + LocalSectionIndex.unpackY(sectionIdx);
       int sectionZ = region.getChunkZ() + LocalSectionIndex.unpackZ(sectionIdx);
-      if (WaterTideSurfaceHook.isSectionActivelyRendered(sectionX, sectionY, sectionZ)) {
+      if (WaterTideVolumetricHook.isSectionActivelyRendered(sectionX, sectionY, sectionZ)) {
         return;
       }
     }

@@ -1,6 +1,6 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
-import com.genesiz.hexacreatecore.threedified.shaders.hooks.WaterTideSurfaceHook;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVolumetricHook;
 import net.caffeinemc.mods.sodium.client.model.color.ColorProvider;
 import net.caffeinemc.mods.sodium.client.model.light.LightPipeline;
 import net.caffeinemc.mods.sodium.client.model.quad.ModelQuadViewMutable;
@@ -49,7 +49,7 @@ public abstract class SodiumFluidAlphaMixin {
       CallbackInfo ci) {
     this.hexacreatecore$suppressFluidAlpha =
         fluidState.is(FluidTags.WATER)
-            && WaterTideSurfaceHook.checkAndNotifyThreadWaterSuppressed();
+            && WaterTideVolumetricHook.checkAndNotifyThreadWaterSuppressed();
   }
 
   @Inject(method = "updateQuad", at = @At("TAIL"), remap = false)

@@ -1,6 +1,6 @@
 package com.genesiz.hexacreatecore.mixins.compat;
 
-import com.genesiz.hexacreatecore.threedified.shaders.hooks.WaterTideSurfaceHook;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVolumetricHook;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.material.FluidState;
 import org.spongepowered.asm.mixin.Mixin;
@@ -17,7 +17,7 @@ public abstract class VanillaWaterSkipMixin {
 
   @Inject(method = "isEmpty", at = @At("HEAD"), cancellable = true)
   private void hexacreatecore$skipStaticTidalWater(CallbackInfoReturnable<Boolean> cir) {
-    if (this.is(FluidTags.WATER) && WaterTideSurfaceHook.checkAndNotifyThreadWaterSuppressed()) {
+    if (this.is(FluidTags.WATER) && WaterTideVolumetricHook.checkAndNotifyThreadWaterSuppressed()) {
       cir.setReturnValue(true);
     }
   }

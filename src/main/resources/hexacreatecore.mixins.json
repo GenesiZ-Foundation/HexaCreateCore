@@ -34,6 +34,7 @@
     "ClientLevelMixin",
     "ItemPropertiesMixin",
     "HumanoidModelMixin",
+    "compat.PunchyMovesBiomeCompatMixin",
     "compat.SodiumConfigBuilderMixin",
     "compat.VanillaWaterSkipMixin",
     "compat.SodiumFluidAlphaMixin",
@@ -46,6 +47,8 @@
     "compat.VanillaLeafSkipMixin",
     "compat.MutableBlockPosMixin",
     "compat.ClientBlockChangeAmbianceMixin",
+    "compat.WakesReforgedCompatMixin",
+    "compat.WakesSplashPlaneCompatMixin",
     "compat.AstralLumenArrayMixin$SuppressArrayParticleSpamMixin",
     "compat.AstralLumenArrayMixin$ReplaceArrayVisualsMixin",
     "compat.AstralAttunementAltarMixin",
@@ -62,3 +65,4 @@
     "requireAnnotations": true
   }
 }
+

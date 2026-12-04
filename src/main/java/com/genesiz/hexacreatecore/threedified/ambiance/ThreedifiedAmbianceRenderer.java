@@ -11,6 +11,7 @@ import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GodrayVolumetric
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.GroundCellCache;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.OverworldGroundVolumetricHook;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.UnderwaterCausticVolumetricHook;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVolumetricHook;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import net.minecraft.client.Minecraft;
@@ -78,10 +79,6 @@ public final class ThreedifiedAmbianceRenderer {
       com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("GrassWind", t);
 
       t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
-      WaterTideSurfaceHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
-      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("WaterTide", t);
-
-      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       UnderwaterCausticVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
       com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("Caustics", t);
 
@@ -92,6 +89,10 @@ public final class ThreedifiedAmbianceRenderer {
       t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       PlantSwayHook.render(poseStack, bufferSource, mc.level, camera, simTicks);
       com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("PlantSway", t);
+
+      t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
+      WaterTideVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
+      com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.stop("WaterTide", t);
 
       t = com.genesiz.hexacreatecore.threedified.ThreedifiedProfiler.start();
       GodrayVolumetricHook.render(poseStack, bufferSource, mc.level, camera, partialTick, timeSeconds);
@@ -125,6 +126,7 @@ public final class ThreedifiedAmbianceRenderer {
     AmbiancePlayerWake.reset();
     GroundCellCache.clear();
     GrassWindSurfaceHook.clear();
+    WaterTideVolumetricHook.clear();
     WaterTideSurfaceHook.clear();
     UnderwaterCausticVolumetricHook.clear();
     GodrayVolumetricHook.clear();

@@ -2306,5 +2306,33 @@ public final class UnifiedVolumetricEngine {
     return (a << 24) | (argb & 0x00FFFFFF);
   }
 
+  public static void renderPolarFluidQuad(
+    VertexConsumer vc, Matrix4f m,
+    float x00, float y00, float z00, int c00,
+    float x10, float y10, float z10, int c10,
+    float x11, float y11, float z11, int c11,
+    float x01, float y01, float z01, int c01
+  ) {
+    if (((c00 | c10 | c11 | c01) >>> 24) <= 2) return;
+    RawGeometry.vertex(vc, m, x11, y11, z11, c11);
+    RawGeometry.vertex(vc, m, x01, y01, z01, c01);
+    RawGeometry.vertex(vc, m, x00, y00, z00, c00);
+    RawGeometry.vertex(vc, m, x10, y10, z10, c10);
+  }
+
+  public static void renderColorVoxelQuad(
+    VertexConsumer vc, Matrix4f m,
+    float x0, float y0, float z0,
+    float x1, float y1, float z1,
+    float x2, float y2, float z2,
+    float x3, float y3, float z3,
+    int argb
+  ) {
+    if ((argb >>> 24) <= 2) return;
+    RawGeometry.vertex(vc, m, x0, y0, z0, argb);
+    RawGeometry.vertex(vc, m, x1, y1, z1, argb);
+    RawGeometry.vertex(vc, m, x2, y2, z2, argb);
+    RawGeometry.vertex(vc, m, x3, y3, z3, argb);
+  }
 
 }

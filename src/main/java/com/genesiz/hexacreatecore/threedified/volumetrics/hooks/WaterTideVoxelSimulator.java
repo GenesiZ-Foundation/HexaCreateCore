@@ -1,0 +1,1958 @@
+package com.genesiz.hexacreatecore.threedified.volumetrics.hooks;
+
+import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceClientSettings;
+import com.genesiz.hexacreatecore.threedified.volumetrics.dictionaries.WaterTideVolumetricDictionary;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanWaveMarkerField;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterRuleRegistry;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterTopologyAnalyzer;
+import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterWaveRule;
+import com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine;
+import com.mojang.blaze3d.vertex.VertexConsumer;
+import it.unimi.dsi.fastutil.floats.FloatArrayList;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.BiomeColors;
+import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.core.SectionPos;
+import net.minecraft.tags.BiomeTags;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.projectile.FishingHook;
+import net.minecraft.world.entity.vehicle.Boat;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.shapes.VoxelShape;
+import org.joml.Matrix4f;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public final class WaterTideVoxelSimulator {
+
+  public static final float VOXEL_STEP = 0.0625f;
+
+  private static final float WAKE_ALPHA = 0.5776f;
+  private static final float WAKE_BETA = 0.9039f;
+  private static final float INITIAL_STRENGTH = 20.0f;
+  private static final float PADDLE_STRENGTH = 100.0f;
+  private static final float SPLASH_STRENGTH = 100.0f;
+
+  private static final int MAX_BRICK_POOL = 8192;
+  private static final ArrayDeque<VoxelBrick> BRICK_POOL = new ArrayDeque<>(MAX_BRICK_POOL);
+
+  private static final int[] SCRATCH_WATER_Y = new int[256];
+  private static final int[] SCRATCH_DEPTH = new int[256];
+  private static final int[] SCRATCH_BIOME = new int[256];
+  private static final int[] SCRATCH_LIGHT = new int[256];
+  private static final boolean[] SCRATCH_USED = new boolean[256];
+  private static final LongArrayList SCRATCH_SUPPRESSED = new LongArrayList(256);
+  private static final LongOpenHashSet SCRATCH_WATER_SECS = new LongOpenHashSet(8);
+  private static final LongOpenHashSet SCRATCH_DIRTY_SECS = new LongOpenHashSet(16);
+  private static final FloatArrayList SCRATCH_QUADS = new FloatArrayList(64);
+
+  private static final class EntityWakeState {
+    double prevX, prevY, prevZ;
+    boolean wasOnSurface;
+    int lastSeenEpoch;
+    EntityWakeState(double x, double y, double z, boolean onSurface) {
+      this.prevX = x; this.prevY = y; this.prevZ = z; this.wasOnSurface = onSurface;
+    }
+  }
+
+  private static final class CoastalWavePulse {
+    int waterY;
+    float x, z;
+    float vx, vz;
+    float crestHalfWidth;
+    float shrinkPerTick;
+    float contourElev;
+    float strength;
+    int maxWaveLandBlocks;
+    int maxWakeLandBlocks;
+    boolean isShoreWave;
+    int life;
+  }
+
+  private final Long2ObjectOpenHashMap<VoxelBrick> brickMap = new Long2ObjectOpenHashMap<>(4096);
+  private final List<VoxelBrick> brickList = new ArrayList<>(4096);
+  private final Int2ObjectOpenHashMap<EntityWakeState> entityStates = new Int2ObjectOpenHashMap<>(64);
+  private final List<CoastalWavePulse> coastalPulses = new ArrayList<>(24);
+  private final BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+  private final BlockPos.MutableBlockPos aboveProbe = new BlockPos.MutableBlockPos();
+
+  private float lastTime = Float.NaN;
+  private float currentTideTime = 0.0f;
+  private float stepAccum = 0.0f;
+  private int tickParity = 0;
+  private int trackerEpoch = 1;
+  private int tidePulseCounter = 0;
+  private int lastSwashStep = Integer.MIN_VALUE;
+  private boolean neighborsDirty = false;
+
+  public static void prewarmPools() {
+    while (3072 > BRICK_POOL.size()) {
+      BRICK_POOL.addLast(new VoxelBrick());
+    }
+  }
+
+  private static VoxelBrick acquireBrick(
+    int bx, int by, int bz, int biomeRgb, int packedLight,
+    boolean isAirBrick, boolean isShore, boolean isBeachSwash, int waterDepth
+  ) {
+    VoxelBrick b = BRICK_POOL.pollLast();
+    if (b == null) b = new VoxelBrick();
+    b.reinit(bx, by, bz, biomeRgb, packedLight, isAirBrick, isShore, isBeachSwash, waterDepth);
+    return b;
+  }
+
+  private static void recycleBrick(VoxelBrick b) {
+    b.above = null; b.below = null;
+    b.north = null; b.south = null;
+    b.west = null; b.east = null;
+    b.wakeField = null;
+    b.activeRule = null;
+    if (MAX_BRICK_POOL > BRICK_POOL.size()) {
+      BRICK_POOL.addLast(b);
+    }
+  }
+
+  public static final class ChunkScanResult {
+    public final long[] suppressedPacked;
+    public final long[] waterSections;
+    public final long[] dirtySections;
+    public final float minY;
+    public final float maxY;
+    public final float[] farQuads;
+    public final int[] oceanGrid;
+
+    public final int uniformWy;
+    public final boolean hasMixedWy;
+    public final long suppMask0, suppMask1, suppMask2, suppMask3;
+
+    public int cachedPhaseStep = Integer.MIN_VALUE;
+    public float[] cachedOceanQuads = null;
+    public int cachedOceanQuadLen = 0;
+
+    public ChunkScanResult(long[] suppressedPacked, long[] waterSections, long[] dirtySections, float minY, float maxY) {
+      this(suppressedPacked, waterSections, dirtySections, minY, maxY, null, null);
+    }
+
+    public ChunkScanResult(long[] suppressedPacked, long[] waterSections, long[] dirtySections, float minY, float maxY, float[] farQuads) {
+      this(suppressedPacked, waterSections, dirtySections, minY, maxY, farQuads, null);
+    }
+
+    public ChunkScanResult(long[] suppressedPacked, long[] waterSections, long[] dirtySections, float minY, float maxY, float[] farQuads, int[] oceanGrid) {
+      this.suppressedPacked = suppressedPacked;
+      this.waterSections = waterSections;
+      this.dirtySections = dirtySections;
+      this.minY = minY;
+      this.maxY = maxY;
+      this.farQuads = farQuads;
+      this.oceanGrid = oceanGrid;
+
+      int uWy = Integer.MIN_VALUE;
+      boolean mixed = false;
+      long m0 = 0L, m1 = 0L, m2 = 0L, m3 = 0L;
+
+      for (int i = 0, n = suppressedPacked.length; i != n; i++) {
+        long p = suppressedPacked[i];
+        int wy = BlockPos.getY(p);
+        if (uWy == Integer.MIN_VALUE) {
+          uWy = wy;
+        } else if (wy != uWy) {
+          mixed = true;
+          break;
+        }
+        int cell = ((BlockPos.getZ(p) & 15) << 4) | (BlockPos.getX(p) & 15);
+        int word = cell >>> 6;
+        long bit = 1L << (cell & 63);
+        if (word == 0) m0 |= bit;
+        else if (word == 1) m1 |= bit;
+        else if (word == 2) m2 |= bit;
+        else m3 |= bit;
+      }
+
+      this.uniformWy = uWy;
+      this.hasMixedWy = mixed;
+      this.suppMask0 = m0;
+      this.suppMask1 = m1;
+      this.suppMask2 = m2;
+      this.suppMask3 = m3;
+    }
+
+    public boolean isSuppressedAt(int wx, int wy, int wz, long packedPos) {
+      if (suppressedPacked.length == 0) return false;
+      if (!hasMixedWy) {
+        if (wy != uniformWy) return false;
+        int cell = ((wz & 15) << 4) | (wx & 15);
+        int word = cell >>> 6;
+        long mask = (word == 0) ? suppMask0 : ((word == 1) ? suppMask1 : ((word == 2) ? suppMask2 : suppMask3));
+        return ((mask >>> (cell & 63)) & 1L) != 0L;
+      }
+      for (int i = 0, n = suppressedPacked.length; i != n; i++) {
+        if (suppressedPacked[i] == packedPos) return true;
+      }
+      return false;
+    }
+  }
+
+  public void clear() {
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      recycleBrick(brickList.get(i));
+    }
+    brickMap.clear();
+    brickList.clear();
+    coastalPulses.clear();
+    entityStates.clear();
+    lastTime = Float.NaN;
+    stepAccum = 0.0f;
+    lastSwashStep = Integer.MIN_VALUE;
+    neighborsDirty = false;
+  }
+
+  public void removeChunkBricks(int cx, int cz) {
+    int minX = cx << 4, maxX = minX + 15;
+    int minZ = cz << 4, maxZ = minZ + 15;
+    boolean removedAny = false;
+
+    for (int i = brickList.size() - 1; i >= 0; i--) {
+      VoxelBrick b = brickList.get(i);
+      if (b.bx >= minX && maxX >= b.bx && b.bz >= minZ && maxZ >= b.bz) {
+        if (b.north != null) b.north.neighborsLinked = false;
+        if (b.south != null) b.south.neighborsLinked = false;
+        if (b.west != null) b.west.neighborsLinked = false;
+        if (b.east != null) b.east.neighborsLinked = false;
+        brickMap.remove(b.packedPos);
+        brickList.remove(i);
+        recycleBrick(b);
+        removedAny = true;
+      }
+    }
+
+    if (removedAny) {
+      neighborsDirty = true;
+    }
+  }
+
+  private VoxelBrick getBrick(int bx, int by, int bz) {
+    return brickMap.get(BlockPos.asLong(bx, by, bz));
+  }
+
+  public ChunkScanResult scanVanillaChunk(ClientLevel level, LevelChunk chunk, WaterTideVolumetricDictionary dict) {
+    ChunkPos cpos = chunk.getPos();
+    int baseX = cpos.getMinBlockX(), baseZ = cpos.getMinBlockZ();
+    if (!brickList.isEmpty()) removeChunkBricks(cpos.x, cpos.z);
+
+    SCRATCH_SUPPRESSED.clear();
+    SCRATCH_WATER_SECS.clear();
+    SCRATCH_DIRTY_SECS.clear();
+    Arrays.fill(SCRATCH_WATER_Y, Integer.MIN_VALUE);
+
+    boolean pureOceanFastPath = OceanWaveMarkerField.isPureOpenOceanChunk(cpos.x, cpos.z);
+    float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
+    int[] offX = { 0, 0, -1, 1 }, offZ = { -1, 1, 0, 0 };
+    int seaFloorScan = Math.max(level.getMinBuildHeight() + 1, level.getSeaLevel() - 16);
+
+    for (int lz = 0; 16 != lz; lz++) {
+      int wz = baseZ + lz;
+      int rowBase = lz << 4;
+      for (int lx = 0; 16 != lx; lx++) {
+        int wx = baseX + lx;
+        int topY = Math.max(level.getSeaLevel() + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
+        int minScanY = Math.max(level.getMinBuildHeight() + 1, Math.min(seaFloorScan, topY - 40));
+
+        for (int wy = topY; wy >= minScanY; wy--) {
+          probe.set(wx, wy, wz);
+          BlockState state = chunk.getBlockState(probe);
+          if (state.isAir()) continue;
+
+          if (state.getFluidState().is(FluidTags.WATER)) {
+            if (state.getFluidState().isSource() && !state.isFaceSturdy(level, probe, Direction.UP)) {
+              aboveProbe.set(wx, wy + 1, wz);
+              if (!chunk.getBlockState(aboveProbe).getFluidState().is(FluidTags.WATER)) {
+                if (minY > wy) minY = wy;
+                if ((wy + 1) > maxY) maxY = wy + 1;
+                SCRATCH_SUPPRESSED.add(BlockPos.asLong(wx, wy, wz));
+                recordSections(wx, wy, wz, SCRATCH_WATER_SECS, SCRATCH_DIRTY_SECS);
+
+                int depth = 1;
+                for (int d = 1; 6 != d; d++) {
+                  aboveProbe.set(wx, wy - d, wz);
+                  if (!chunk.getBlockState(aboveProbe).getFluidState().is(FluidTags.WATER)) break;
+                  depth++;
+                }
+
+                int biome = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
+                int light = sampleSurfaceLight(level, wx, wy, wz);
+                if (light == 0) light = 0x00F000F0;
+
+                int cell = rowBase + lx;
+                SCRATCH_WATER_Y[cell] = wy;
+                SCRATCH_DEPTH[cell] = depth;
+                SCRATCH_BIOME[cell] = biome;
+                SCRATCH_LIGHT[cell] = light;
+              }
+            }
+            break;
+          }
+
+          if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) continue;
+          if (state.isFaceSturdy(level, probe, Direction.UP)) {
+            aboveProbe.set(wx, wy - 1, wz);
+            if (!chunk.getBlockState(aboveProbe).isAir()) continue;
+          }
+        }
+      }
+    }
+
+    if (SCRATCH_SUPPRESSED.isEmpty()) {
+      return new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
+    }
+
+    if (pureOceanFastPath && SCRATCH_SUPPRESSED.size() == 256) {
+      for (int lz = 0; 16 != lz; lz++) {
+        int wz = baseZ + lz;
+        int rowBase = lz << 4;
+        for (int lx = 0; 16 != lx; lx++) {
+          int wx = baseX + lx;
+          int cell = rowBase + lx;
+          int wy = SCRATCH_WATER_Y[cell];
+          int depth = SCRATCH_DEPTH[cell];
+          int biome = SCRATCH_BIOME[cell];
+          int light = SCRATCH_LIGHT[cell];
+          createBrick(level, wx, wy, wz, 14, biome, light, false, false, false, depth);
+          createBrick(level, wx, wy + 1, wz, 0, biome, light, true, false, false, depth);
+        }
+      }
+      neighborsDirty = true;
+      return new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
+    }
+
+    int maxSwash = AmbianceClientSettings.isCoastalWavesEnabled() ? AmbianceClientSettings.getMaxSwashReachBlocks() : 0;
+    for (int lz = 0; 16 != lz; lz++) {
+      int wz = baseZ + lz;
+      int rowBase = lz << 4;
+      for (int lx = 0; 16 != lx; lx++) {
+        int wx = baseX + lx;
+        int cell = rowBase + lx;
+
+        int wy = SCRATCH_WATER_Y[cell];
+        if (wy != Integer.MIN_VALUE) {
+          int depth = SCRATCH_DEPTH[cell];
+          boolean touchesRealLand = false;
+          for (int d = 0; 4 != d; d++) {
+            aboveProbe.set(wx + offX[d], wy, wz + offZ[d]);
+            BlockState adjState = level.getBlockState(aboveProbe);
+            if (!adjState.isAir() && !adjState.getFluidState().is(FluidTags.WATER) && adjState.isFaceSturdy(level, aboveProbe, Direction.UP)) {
+              touchesRealLand = true;
+              break;
+            }
+          }
+          if (1 >= depth || touchesRealLand) {
+            OceanWaveMarkerField.stampLandmassBlock(wx, wz);
+          }
+          int biome = SCRATCH_BIOME[cell], light = SCRATCH_LIGHT[cell];
+          createBrick(level, wx, wy, wz, 14, biome, light, false, touchesRealLand, false, depth);
+          createBrick(level, wx, wy + 1, wz, 0, biome, light, true, touchesRealLand, false, depth);
+          continue;
+        }
+
+        if (0 >= maxSwash) continue;
+        int topY = Math.max(level.getSeaLevel() + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
+        int minScanY = Math.max(level.getMinBuildHeight() + 1, Math.min(seaFloorScan, topY - 16));
+        for (int sy = topY; sy >= minScanY; sy--) {
+          probe.set(wx, sy, wz);
+          BlockState state = chunk.getBlockState(probe);
+          if (state.isAir() || state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) continue;
+          if (state.isCollisionShapeFullBlock(level, probe)) {
+            aboveProbe.set(wx, sy + 1, wz);
+            if (level.getBlockState(aboveProbe).isAir()) {
+              int foundWaterY = Integer.MIN_VALUE;
+              int foundWaterDist = 1;
+              for (int r = 1; maxSwash >= r && foundWaterY == Integer.MIN_VALUE; r++) {
+                for (int d = 0; 4 != d; d++) {
+                  aboveProbe.set(wx + offX[d] * r, sy, wz + offZ[d] * r);
+                  BlockState adj = level.getBlockState(aboveProbe);
+                  if (adj.getFluidState().is(FluidTags.WATER) && adj.getFluidState().isSource()) {
+                    foundWaterY = sy; foundWaterDist = r; break;
+                  }
+                }
+              }
+              if (foundWaterY != Integer.MIN_VALUE) {
+                OceanWaveMarkerField.stampLandmassBlock(wx, wz);
+                int biome = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
+                int light = sampleSurfaceLight(level, wx, sy, wz);
+                if (light == 0) light = 0x00F000F0;
+                int swashY = sy + 1;
+                createBrick(level, wx, swashY, wz, 0, biome, light, false, true, true, 0);
+                VoxelBrick sb = getBrick(wx, swashY, wz);
+                if (sb != null) sb.swashDepth = foundWaterDist;
+              }
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    neighborsDirty = true;
+    return new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
+  }
+
+  public ChunkScanResult scanFarWaterChunk(ClientLevel level, LevelChunk chunk, WaterTideVolumetricDictionary dict) {
+    ChunkPos cpos = chunk.getPos();
+    int baseX = cpos.getMinBlockX(), baseZ = cpos.getMinBlockZ();
+    if (!brickList.isEmpty()) removeChunkBricks(cpos.x, cpos.z);
+
+    SCRATCH_SUPPRESSED.clear();
+    SCRATCH_WATER_SECS.clear();
+    SCRATCH_DIRTY_SECS.clear();
+    Arrays.fill(SCRATCH_WATER_Y, Integer.MIN_VALUE);
+    float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
+    int seaFloorScan = Math.max(level.getMinBuildHeight() + 1, level.getSeaLevel() - 16);
+
+    for (int lz = 0; lz != 16; lz++) {
+      int wz = baseZ + lz;
+      int rowBase = lz << 4;
+      for (int lx = 0; lx != 16; lx++) {
+        int wx = baseX + lx;
+        int topY = Math.max(level.getSeaLevel() + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
+        int minScanY = Math.max(level.getMinBuildHeight() + 1, Math.min(seaFloorScan, topY - 28));
+
+        for (int wy = topY; wy >= minScanY; wy--) {
+          probe.set(wx, wy, wz);
+          BlockState state = chunk.getBlockState(probe);
+          if (state.isAir()) continue;
+          if (state.getFluidState().is(FluidTags.WATER)) {
+            if (state.getFluidState().isSource() && !state.isFaceSturdy(level, probe, Direction.UP)) {
+              aboveProbe.set(wx, wy + 1, wz);
+              if (!chunk.getBlockState(aboveProbe).getFluidState().is(FluidTags.WATER)) {
+                if (minY > wy) minY = wy;
+                if ((wy + 1) > maxY) maxY = wy + 1;
+                SCRATCH_SUPPRESSED.add(BlockPos.asLong(wx, wy, wz));
+                recordSections(wx, wy, wz, SCRATCH_WATER_SECS, SCRATCH_DIRTY_SECS);
+                int cell = rowBase + lx;
+                SCRATCH_WATER_Y[cell] = wy;
+                SCRATCH_BIOME[cell] = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
+                int light = sampleSurfaceLight(level, wx, wy, wz);
+                SCRATCH_LIGHT[cell] = (light == 0) ? 0x00F000F0 : light;
+              }
+            }
+            break;
+          }
+          if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) continue;
+          if (state.isFaceSturdy(level, probe, Direction.UP)) {
+            aboveProbe.set(wx, wy - 1, wz);
+            if (!chunk.getBlockState(aboveProbe).isAir()) continue;
+          }
+        }
+      }
+    }
+
+    if (SCRATCH_SUPPRESSED.isEmpty()) {
+      return new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
+    }
+
+    SCRATCH_QUADS.clear();
+    Arrays.fill(SCRATCH_USED, false);
+    for (int z = 0; z != 16; z++) {
+      int rBase = z << 4;
+      for (int x = 0; x != 16; x++) {
+        int idx = rBase + x;
+        int wy = SCRATCH_WATER_Y[idx];
+        if (wy == Integer.MIN_VALUE || SCRATCH_USED[idx]) continue;
+        int biome = SCRATCH_BIOME[idx], light = SCRATCH_LIGHT[idx];
+
+        int w = 1;
+        while (16 > (x + w)) {
+          int nIdx = rBase + x + w;
+          if (SCRATCH_USED[nIdx] || SCRATCH_WATER_Y[nIdx] != wy || SCRATCH_BIOME[nIdx] != biome || SCRATCH_LIGHT[nIdx] != light) break;
+          w++;
+        }
+        int d = 1;
+        outer:
+        while (16 > (z + d)) {
+          int nrBase = (z + d) << 4;
+          for (int dx = 0; dx != w; dx++) {
+            int nIdx = nrBase + x + dx;
+            if (SCRATCH_USED[nIdx] || SCRATCH_WATER_Y[nIdx] != wy || SCRATCH_BIOME[nIdx] != biome || SCRATCH_LIGHT[nIdx] != light) break outer;
+          }
+          d++;
+        }
+        for (int dz = 0; dz != d; dz++) {
+          int nrBase = (z + dz) << 4;
+          for (int dx = 0; dx != w; dx++) SCRATCH_USED[nrBase + x + dx] = true;
+        }
+        SCRATCH_QUADS.add(baseX + x); SCRATCH_QUADS.add(wy); SCRATCH_QUADS.add(baseZ + z);
+        SCRATCH_QUADS.add(baseX + x + w); SCRATCH_QUADS.add(baseZ + z + d);
+        SCRATCH_QUADS.add(Float.intBitsToFloat(biome)); SCRATCH_QUADS.add(Float.intBitsToFloat(light)); SCRATCH_QUADS.add(0.0f);
+      }
+    }
+    return new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, SCRATCH_QUADS.toFloatArray(), null);
+  }
+
+  private void createBrick(
+    ClientLevel level, int wx, int wy, int wz, int fillLayers,
+    int biomeRgb, int packedLight, boolean isAirBrick, boolean isShore, boolean isBeachSwash, int waterDepth
+  ) {
+    VoxelBrick b = acquireBrick(wx, wy, wz, biomeRgb, packedLight, isAirBrick, isShore, isBeachSwash, waterDepth);
+    probe.set(wx, wy, wz);
+    BlockState state = level.getBlockState(probe);
+    if (!state.isAir() && !state.getFluidState().is(FluidTags.WATER)) {
+      VoxelShape shape = state.getCollisionShape(level, probe);
+      if (!shape.isEmpty()) {
+        double maxY = shape.max(Direction.Axis.Y);
+        int solidLayers = Mth.clamp(Mth.ceil(maxY * 16.0), 0, 16);
+        for (int y = 0; y != solidLayers; y++) {
+          Arrays.fill(b.solid, y << 4, (y + 1) << 4, (short) 0xFFFF);
+        }
+      }
+    }
+    if (!isAirBrick) {
+      Holder<Biome> biome = level.getBiome(probe);
+      b.isRiverBiome = biome.is(BiomeTags.IS_RIVER);
+      b.isOceanBiome = biome.is(BiomeTags.IS_OCEAN) && !b.isRiverBiome;
+      b.isSwampBiome = biome.is(Biomes.SWAMP) || biome.is(Biomes.MANGROVE_SWAMP);
+      aboveProbe.set(wx, wy + 1, wz);
+      b.isCaveWater = !level.canSeeSky(aboveProbe);
+    }
+    if (!isAirBrick && !isBeachSwash && fillLayers >= 0) {
+      b.topLayer = fillLayers;
+      for (int y = 0; fillLayers >= y; y++) {
+        int rBase = y << 4;
+        for (int z = 0; z != 16; z++) {
+          b.bits[rBase + z] = (short) (0xFFFF & ~b.solid[rBase + z]);
+        }
+      }
+      b.empty = false;
+    }
+    brickMap.put(b.packedPos, b);
+    brickList.add(b);
+  }
+
+  private static void recordSections(int wx, int wy, int wz, LongOpenHashSet waterSecs, LongOpenHashSet dirtySecs) {
+    int sx = wx >> 4, sy = wy >> 4, sz = wz >> 4;
+    waterSecs.add(SectionPos.asLong(sx, sy, sz));
+    for (int dz = -1; 1 >= dz; dz++) {
+      for (int dy = -1; 1 >= dy; dy++) {
+        for (int dx = -1; 1 >= dx; dx++) {
+          dirtySecs.add(SectionPos.asLong(sx + dx, sy + dy, sz + dz));
+        }
+      }
+    }
+  }
+
+  private int sampleSurfaceLight(ClientLevel level, int wx, int wy, int wz) {
+    aboveProbe.set(wx, wy + 1, wz);
+    return LevelRenderer.getLightColor(level, aboveProbe);
+  }
+
+  public void stepAndRenderAll(
+    VertexConsumer vc, Matrix4f mat, ClientLevel level,
+    double camX, double camY, double camZ,
+    int centerCx, int centerCz, int chunkRadius,
+    float tideOffset, float timeSeconds,
+    boolean hasWake, float wakeX, float wakeY, float wakeZ, float wakeSpeed,
+    WaterTideVolumetricDictionary dict
+  ) {
+    if (brickList.isEmpty()) return;
+    if (neighborsDirty) {
+      WaterTopologyAnalyzer.analyze(level, brickList, brickMap);
+      neighborsDirty = false;
+    }
+
+    this.currentTideTime = timeSeconds;
+    if (Float.isNaN(lastTime)) lastTime = timeSeconds;
+    float dt = Mth.clamp(timeSeconds - lastTime, 0.0f, 0.08f);
+    lastTime = timeSeconds;
+    stepAccum += dt;
+
+    float stepDt = 1.0f / AmbianceClientSettings.getWaterSimTps();
+    int steps = 0;
+    while (stepAccum >= stepDt && steps != 2) {
+      stepAccum -= stepDt;
+      steps++;
+      stepProceduralTideRules(camX, camZ);
+      processWakesInteractions(level, camX, camZ);
+      stepWaveAndVoxelPhysics(level);
+    }
+
+    int epoch = dict.getLightingEpoch();
+    float fCamX = (float) camX, fCamY = (float) camY, fCamZ = (float) camZ;
+    int renderStamp = ++tickParity;
+    int detailDist = AmbianceClientSettings.getWaterDetailDistMeters();
+    float detailDistSq = detailDist * detailDist;
+
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      VoxelBrick brick = brickList.get(i);
+      if (brick.empty || brick.renderedStamp == renderStamp) continue;
+      if (brick.colorEpoch != epoch) brick.refreshColors(dict);
+
+      float dx = brick.bx - fCamX;
+      float dz = brick.bz - fCamZ;
+      boolean farDetailCull = (dx * dx + dz * dz) > detailDistSq;
+
+      if (brick.canFastRender() || (farDetailCull && !brick.isAirBrick && !brick.isBeachSwash)) {
+        emitMergedCalmPatch(vc, mat, brick, epoch, dict, fCamX, fCamY, fCamZ, renderStamp);
+      } else {
+        brick.renderedStamp = renderStamp;
+        emitBrickGreedyMesh(vc, mat, brick, dx, brick.by - fCamY, dz);
+      }
+    }
+  }
+
+  private void stepProceduralTideRules(double camX, double camZ) {
+    if (!AmbianceClientSettings.isCoastalWavesEnabled() || 0 >= AmbianceClientSettings.getMaxCoastalWaves()) {
+      coastalPulses.clear();
+      return;
+    }
+    if (brickList.isEmpty()) return;
+
+    int baseWaterY = Integer.MIN_VALUE;
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      VoxelBrick b = brickList.get(i);
+      if (b.waveLockTimer > 0) b.waveLockTimer--;
+      if (baseWaterY == Integer.MIN_VALUE && !b.isAirBrick && !b.isBeachSwash) baseWaterY = b.by;
+    }
+    if (baseWaterY == Integer.MIN_VALUE) return;
+
+    tidePulseCounter++;
+    int maxParentWaves = AmbianceClientSettings.getMaxCoastalWaves();
+    int maxTotalPulses = Math.max(4, maxParentWaves * 2);
+    float spawnDiameter = AmbianceClientSettings.getCoastalSpawnRadiusMeters() * 2.0f;
+    int maxSwash = AmbianceClientSettings.getMaxSwashReachBlocks();
+    int maxSplit = AmbianceClientSettings.getShoreWaveMaxSplit();
+
+    if ((tidePulseCounter % 6) == 0 && maxParentWaves > coastalPulses.size()) {
+      int seed = tidePulseCounter * 1103515245 + 12345;
+      for (int attempt = 0; attempt != 32; attempt++) {
+        seed = seed * 1664525 + 1013904223;
+        float ox = (((seed >>> 8) & 1023) / 1023.0f - 0.5f) * spawnDiameter;
+        float oz = (((seed >>> 18) & 1023) / 1023.0f - 0.5f) * spawnDiameter;
+        VoxelBrick greenBrick = getBrick(Mth.floor(camX + ox), baseWaterY, Mth.floor(camZ + oz));
+        if (greenBrick == null || greenBrick.isAirBrick || greenBrick.isBeachSwash) continue;
+        if (greenBrick.waveLockTimer > 0) continue;
+        if (2.0f > greenBrick.exactShoreDist || greenBrick.exactShoreDist > 3.5f) continue;
+        if (0.01f >= (greenBrick.shoreDirX * greenBrick.shoreDirX + greenBrick.shoreDirZ * greenBrick.shoreDirZ)) continue;
+
+        seed = seed * 1664525 + 1013904223;
+        float fullWidth = 4.0f + (((seed >>> 8) & 1023) / 1023.0f) * 10.0f;
+        int rawWaveReach = (7.0f >= fullWidth) ? 1 : 2;
+        CoastalWavePulse p = new CoastalWavePulse();
+        p.waterY = greenBrick.by;
+        p.x = greenBrick.bx + 0.5f;
+        p.z = greenBrick.bz + 0.5f;
+        p.vx = greenBrick.shoreDirX * 0.18f;
+        p.vz = greenBrick.shoreDirZ * 0.18f;
+        p.crestHalfWidth = fullWidth * 0.5f;
+        p.contourElev = greenBrick.seabedElevation;
+        p.strength = 2.4f;
+        p.maxWaveLandBlocks = Math.min(maxSwash, rawWaveReach);
+        p.maxWakeLandBlocks = Math.min(maxSwash, rawWaveReach + 1);
+        p.life = 28;
+        coastalPulses.add(p);
+        lockCoastalZone(p.waterY, p.x, p.z, p.crestHalfWidth + 2.0f, 65);
+        break;
+      }
+    }
+
+    int seed = tidePulseCounter * 747796405 + 289133645;
+    for (int i = coastalPulses.size() - 1; i >= 0; i--) {
+      CoastalWavePulse p = coastalPulses.get(i);
+      p.x += p.vx;
+      p.z += p.vz;
+      p.life--;
+      if (p.isShoreWave && p.shrinkPerTick > 0.0f) p.crestHalfWidth -= p.shrinkPerTick;
+      if (0 >= p.life || 0.25f > p.crestHalfWidth) {
+        coastalPulses.remove(i);
+        continue;
+      }
+
+      int bx = Mth.floor(p.x), bz = Mth.floor(p.z);
+      VoxelBrick cur = getBrick(bx, p.waterY, bz);
+      if (cur == null || cur.isAirBrick) cur = getBrick(bx, p.waterY + 1, bz);
+      if (cur == null || cur.isAirBrick || cur.exactShoreDist > 4.0f) {
+        coastalPulses.remove(i);
+        continue;
+      }
+      if (p.isShoreWave && cur.isBeachSwash && cur.swashDepth > p.maxWaveLandBlocks) {
+        coastalPulses.remove(i);
+        continue;
+      }
+
+      lockCoastalZone(p.waterY, p.x, p.z, p.crestHalfWidth + 1.5f, 14);
+      if (!p.isShoreWave && (cur.shoreDirX * cur.shoreDirX + cur.shoreDirZ * cur.shoreDirZ) > 0.01f) {
+        float spd = Mth.sqrt(p.vx * p.vx + p.vz * p.vz);
+        p.vx = Mth.lerp(0.30f, p.vx, cur.shoreDirX * spd);
+        p.vz = Mth.lerp(0.30f, p.vz, cur.shoreDirZ * spd);
+      }
+
+      if (!p.isShoreWave && (cur.isShore || 1.5f >= cur.exactShoreDist) && !cur.isBeachSwash) {
+        coastalPulses.remove(i);
+        seed = seed * 1664525 + 1013904223;
+        int splitCount = 1 + (((seed >>> 16) & 7) % maxSplit);
+        float tangentX = -p.vz, tangentZ = p.vx;
+        float tLen = Mth.sqrt(tangentX * tangentX + tangentZ * tangentZ);
+        if (tLen > 1e-4f) {
+          tangentX /= tLen;
+          tangentZ /= tLen;
+        }
+
+        for (int s = 0; s != splitCount && maxTotalPulses > coastalPulses.size(); s++) {
+          seed = seed * 1664525 + 1013904223; float rStart = ((seed >>> 8) & 1023) / 1023.0f;
+          seed = seed * 1664525 + 1013904223; float rEnd = ((seed >>> 8) & 1023) / 1023.0f;
+          seed = seed * 1664525 + 1013904223; float rSpeed = ((seed >>> 8) & 1023) / 1023.0f;
+          float frac = (splitCount == 1) ? ((rStart - 0.5f) * 0.4f) : ((s / (float) (splitCount - 1)) - 0.5f);
+          float startHalfW = Mth.clamp(p.crestHalfWidth * (0.25f + rStart * 0.50f), 0.65f, Math.max(0.70f, p.crestHalfWidth * 0.80f));
+          float endHalfW = Mth.clamp(startHalfW * (0.15f + rEnd * 0.45f), 0.25f, startHalfW * 0.75f);
+          int childLife = 12 + p.maxWaveLandBlocks * 4 + Math.round(rSpeed * 6.0f);
+          float speedMult = 1.02f + rSpeed * 0.22f;
+
+          CoastalWavePulse sw = new CoastalWavePulse();
+          sw.waterY = p.waterY;
+          sw.x = p.x + tangentX * (frac * p.crestHalfWidth * 1.15f);
+          sw.z = p.z + tangentZ * (frac * p.crestHalfWidth * 1.15f);
+          sw.vx = p.vx * speedMult;
+          sw.vz = p.vz * speedMult;
+          sw.crestHalfWidth = startHalfW;
+          sw.shrinkPerTick = (startHalfW - endHalfW) / childLife;
+          sw.strength = 3.8f;
+          sw.maxWaveLandBlocks = p.maxWaveLandBlocks;
+          sw.maxWakeLandBlocks = p.maxWakeLandBlocks;
+          sw.isShoreWave = true;
+          sw.life = childLife;
+          coastalPulses.add(sw);
+        }
+        continue;
+      }
+      stampWavePulse(p);
+    }
+  }
+
+  private void lockCoastalZone(int baseWaterY, float wx, float wz, float radius, int lockTicks) {
+    int minBx = Mth.floor(wx - radius), maxBx = Mth.floor(wx + radius);
+    int minBz = Mth.floor(wz - radius), maxBz = Mth.floor(wz + radius);
+    float rSq = radius * radius;
+    for (int bx = minBx; maxBx >= bx; bx++) {
+      for (int bz = minBz; maxBz >= bz; bz++) {
+        float dx = (bx + 0.5f) - wx, dz = (bz + 0.5f) - wz;
+        if ((dx * dx + dz * dz) > rSq) continue;
+        VoxelBrick b = getBrick(bx, baseWaterY, bz);
+        if (b != null && !b.isAirBrick && lockTicks > b.waveLockTimer) b.waveLockTimer = lockTicks;
+      }
+    }
+  }
+
+  private static float getEffectiveContourElev(VoxelBrick b) {
+    if (b == null || b.isAirBrick) return 6.4f;
+    if (b.isBeachSwash) return 6.0f + Math.max(1, b.swashDepth) * 0.42f;
+    return b.seabedElevation;
+  }
+
+  private void stampWavePulse(CoastalWavePulse p) {
+    float forwardReach = p.isShoreWave ? (0.75f + p.maxWakeLandBlocks * 0.45f) : 0.75f;
+    float radius = p.crestHalfWidth + forwardReach + 0.75f;
+    int minBx = Mth.floor(p.x - radius), maxBx = Mth.floor(p.x + radius);
+    int minBz = Mth.floor(p.z - radius), maxBz = Mth.floor(p.z + radius);
+    float len = Mth.sqrt(p.vx * p.vx + p.vz * p.vz);
+    float nx = len > 1e-4f ? p.vx / len : 1.0f, nz = len > 1e-4f ? p.vz / len : 0.0f;
+    float tx = -nz, tz = nx;
+
+    for (int bx = minBx; maxBx >= bx; bx++) {
+      for (int bz = minBz; maxBz >= bz; bz++) {
+        VoxelBrick b = getBrick(bx, p.waterY, bz);
+        if (b == null || b.isAirBrick) b = getBrick(bx, p.waterY + 1, bz);
+        if (b == null || b.isAirBrick) continue;
+
+        if (!b.isBeachSwash && b.exactShoreDist > 3.5f) continue;
+        if (b.isBeachSwash && b.swashDepth > p.maxWakeLandBlocks) continue;
+
+        float centerElev = getEffectiveContourElev(b);
+        float dElevDx = (getEffectiveContourElev(b.east) - getEffectiveContourElev(b.west)) * 0.5f;
+        float dElevDz = (getEffectiveContourElev(b.south) - getEffectiveContourElev(b.north)) * 0.5f;
+        WakeWaveField wf = null;
+
+        for (int z = 0; z != 16; z++) {
+          float fz = ((z + 0.5f) * VOXEL_STEP) - 0.5f;
+          float dz = (bz + 0.5f + fz) - p.z;
+          for (int x = 0; x != 16; x++) {
+            float fx = ((x + 0.5f) * VOXEL_STEP) - 0.5f;
+            float dx = (bx + 0.5f + fx) - p.x;
+            float alongRatio = Math.abs(dx * tx + dz * tz) / p.crestHalfWidth;
+            if (alongRatio > 1.0f) continue;
+
+            float widthFalloff = (1.0f - alongRatio * alongRatio);
+            widthFalloff *= widthFalloff;
+
+            float val;
+            if (p.isShoreWave) {
+              float bowLag = alongRatio * alongRatio * (forwardReach * 0.55f);
+              float signedForward = (dx * nx + dz * nz) + bowLag;
+              if (-0.55f > signedForward || signedForward > forwardReach) continue;
+              float normDist = (signedForward >= 0.0f) ? (signedForward / forwardReach) : (-signedForward / 0.55f);
+              val = p.strength * (1.0f - normDist * normDist) * widthFalloff;
+            } else {
+              float elevDiff = Math.abs((centerElev + fx * dElevDx + fz * dElevDz) - p.contourElev);
+              if (elevDiff > 0.85f) continue;
+              val = p.strength * (1.0f - elevDiff / 0.85f) * widthFalloff;
+            }
+            if (0.35f >= val) continue;
+            if (wf == null) {
+              wf = b.getOrCreateWakeField();
+              b.wakeUp(14);
+            }
+            int idx = (z + 1) * 18 + (x + 1);
+            if (val > wf.initialValues[idx]) wf.initialValues[idx] = val;
+          }
+        }
+      }
+    }
+  }
+
+  private int sampleAveragedChunkBiome(ClientLevel level, int baseX, int wy, int baseZ) {
+    int r = 0, g = 0, b = 0;
+    int[] ox = { 2, 13, 2, 13 };
+    int[] oz = { 2, 2, 13, 13 };
+    for (int i = 0; 4 > i; i++) {
+      probe.set(baseX + ox[i], wy, baseZ + oz[i]);
+      int rgb = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
+      r += (rgb >> 16) & 0xFF;
+      g += (rgb >> 8) & 0xFF;
+      b += rgb & 0xFF;
+    }
+    return ((r >> 2) << 16) | ((g >> 2) << 8) | (b >> 2);
+  }
+
+  private void processWakesInteractions(ClientLevel level, double camX, double camZ) {
+    float wakeDist = AmbianceClientSettings.getEntityWakeDistMeters();
+    float wakeMult = AmbianceClientSettings.getPlayerWakeMultiplier();
+    if (0.0f >= wakeDist || 0.0f >= wakeMult) return;
+    float maxWakeDistSq = wakeDist * wakeDist;
+    boolean allowSplash = AmbianceClientSettings.isSplashDropletsEnabled();
+    int epoch = ++trackerEpoch;
+
+    for (Entity entity : level.entitiesForRendering()) {
+      if (entity.isSpectator() || entity instanceof FishingHook) continue;
+      double ex = entity.getX(), ez = entity.getZ();
+      if (((ex - camX) * (ex - camX) + (ez - camZ) * (ez - camZ)) > maxWakeDistSq) continue;
+
+      AABB box = entity.getBoundingBox();
+      int bx = Mth.floor(ex), bz = Mth.floor(ez);
+      VoxelBrick surfaceBrick = null;
+      int minBy = Mth.floor(box.minY - 0.35);
+      int maxBy = Mth.floor(box.maxY + 0.25);
+      for (int by = minBy; maxBy >= by; by++) {
+        VoxelBrick b = getBrick(bx, by, bz);
+        if (b != null && !b.isAirBrick && !b.isBeachSwash && !b.empty) {
+          float wy = b.by + (b.topLayer + 1) * VOXEL_STEP;
+          if (box.maxY >= b.by && (wy + 0.35f) >= box.minY) {
+            surfaceBrick = b;
+            break;
+          }
+        }
+      }
+
+      EntityWakeState st = entityStates.get(entity.getId());
+      if (st == null) {
+        st = new EntityWakeState(ex, entity.getY(), ez, surfaceBrick != null);
+        entityStates.put(entity.getId(), st);
+      }
+      st.lastSeenEpoch = epoch;
+      double numVx = ex - st.prevX, numVy = entity.getY() - st.prevY, numVz = ez - st.prevZ;
+      double distSq = numVx * numVx + numVz * numVz;
+
+      if (surfaceBrick != null && 16.0 >= distSq) {
+        int waterY = surfaceBrick.by;
+        double horizVel = Math.sqrt(distSq);
+        double vertVel = Math.abs(numVy);
+
+        if (!st.wasOnSurface) {
+          injectWakeSplashNodes(entity, waterY, SPLASH_STRENGTH * wakeMult, Math.max(0.15, vertVel));
+          if (allowSplash && vertVel > 0.12) launchAirSplashDroplets(surfaceBrick, ex, ez, (float) vertVel * wakeMult);
+        }
+        if (entity instanceof Boat boat) {
+          injectWakeBoatPaddles(boat, waterY, horizVel * wakeMult);
+        }
+        if (horizVel > 1.0e-3) {
+          injectWakeThickTrail(st.prevX, st.prevZ, ex, ez, waterY, INITIAL_STRENGTH * wakeMult, horizVel, entity.getBbWidth());
+          float dirX = (float) (numVx / horizVel);
+          float dirZ = (float) (numVz / horizVel);
+          injectBasinWakeWave(surfaceBrick, dirX, dirZ, (float) (horizVel * wakeMult * 0.65));
+        }
+      } else if (st.wasOnSurface && surfaceBrick == null && Math.abs(numVy) > 0.1) {
+        int waterY = Mth.floor(st.prevY);
+        injectWakeSplashNodes(entity, waterY, SPLASH_STRENGTH * wakeMult, Math.abs(numVy));
+      }
+
+      st.prevX = ex; st.prevY = entity.getY(); st.prevZ = ez;
+      st.wasOnSurface = (surfaceBrick != null);
+    }
+
+    if ((epoch & 31) == 0 && !entityStates.isEmpty()) {
+      var it = entityStates.int2ObjectEntrySet().fastIterator();
+      while (it.hasNext()) if (it.next().getValue().lastSeenEpoch != epoch) it.remove();
+    }
+  }
+
+  private void injectBasinWakeWave(VoxelBrick center, float dirX, float dirZ, float addedEnergy) {
+    for (int dz = -6; 6 >= dz; dz++) {
+      for (int dx = -6; 6 >= dx; dx++) {
+        VoxelBrick b = getBrick(center.bx + dx, center.by, center.bz + dz);
+        if (b != null && !b.isAirBrick && !b.isBeachSwash && b.basinStamp == center.basinStamp) {
+          b.basinWakeEnergy = Math.min(1.0f, b.basinWakeEnergy + addedEnergy);
+          b.basinWakeDirX = dirX;
+          b.basinWakeDirZ = dirZ;
+        }
+      }
+    }
+  }
+
+  private void setWakeSubPixel(int px, int waterY, int pz, float value) {
+    int bx = px >> 4;
+    int bz = pz >> 4;
+    int lx = px & 15;
+    int lz = pz & 15;
+    for (int oz = -1; 1 >= oz; oz++) {
+      int spz = lz + oz;
+      int tbx = bx;
+      int tbz = bz;
+      if (0 > spz) { tbz--; spz += 16; }
+      else if (spz >= 16) { tbz++; spz -= 16; }
+      for (int ox = -1; 1 >= ox; ox++) {
+        int spx = lx + ox;
+        int fbx = tbx;
+        if (0 > spx) { fbx--; spx += 16; }
+        else if (spx >= 16) { fbx++; spx -= 16; }
+        VoxelBrick b = getBrick(fbx, waterY, tbz);
+        if (b == null || b.isAirBrick || b.isBeachSwash) continue;
+        WakeWaveField wf = b.getOrCreateWakeField();
+        b.wakeUp(20);
+        wf.initialValues[(spz + 1) * 18 + (spx + 1)] = value;
+      }
+    }
+  }
+
+  private void injectBresenhamSubPixels(int x1, int z1, int x2, int z2, int waterY, float strength, double velocity) {
+    float val = (float) (strength * velocity);
+    if (1.0f > val) return;
+    int dx = x2 - x1;
+    int dz = z2 - z1;
+    int stepX = dx >= 0 ? 1 : -1;
+    int stepZ = dz >= 0 ? 1 : -1;
+    int absX = Math.abs(dx);
+    int absZ = Math.abs(dz);
+    if (absX >= absZ) {
+      int err = 0;
+      int z = z1;
+      for (int x = x1; x != x2 + stepX; x += stepX) {
+        setWakeSubPixel(x, waterY, z, val);
+        err += absZ * 2;
+        if (err >= absX) {
+          z += stepZ;
+          err -= absX * 2;
+        }
+      }
+    } else {
+      int err = 0;
+      int x = x1;
+      for (int z = z1; z != z2 + stepZ; z += stepZ) {
+        setWakeSubPixel(x, waterY, z, val);
+        err += absX * 2;
+        if (err >= absZ) {
+          x += stepX;
+          err -= absZ * 2;
+        }
+      }
+    }
+  }
+
+  private void injectWakeThickTrail(double fromX, double fromZ, double toX, double toZ, int waterY, float strength, double velocity, float width) {
+    double dx = toX - fromX;
+    double dz = toZ - fromZ;
+    if ((dx * dx + dz * dz) > 16.0) return;
+    int x1 = Mth.floor(fromX * 16.0);
+    int z1 = Mth.floor(fromZ * 16.0);
+    int x2 = Mth.floor(toX * 16.0);
+    int z2 = Mth.floor(toZ * 16.0);
+    int w = (int) (0.8f * width * 16.0f * 0.5f);
+    double len = Math.sqrt(dx * dx + dz * dz);
+    if (1.0e-5 > len) return;
+    double nx = -dz / len;
+    double nz = dx / len;
+    for (int i = -w; w >= i; i++) {
+      int ox = Mth.floor(nx * i);
+      int oz = Mth.floor(nz * i);
+      injectBresenhamSubPixels(x1 + ox, z1 + oz, x2 + ox, z2 + oz, waterY, strength, velocity);
+    }
+  }
+
+  private void injectWakeSplashNodes(Entity entity, int waterY, float strength, double verticalVel) {
+    int w = (int) (0.8f * entity.getBbWidth() * 16.0f * 0.5f);
+    int cx = (int) (entity.getX() * 16.0);
+    int cz = (int) (entity.getZ() * 16.0);
+    float val = (float) (strength * verticalVel);
+    if (1.0f > val) return;
+    for (int dz = -w; w >= dz; dz++) {
+      for (int dx = -w; w >= dx; dx++) {
+        if ((w * w) >= (dx * dx + dz * dz)) {
+          setWakeSubPixel(cx + dx, waterY, cz + dz, val);
+        }
+      }
+    }
+  }
+
+  private void injectWakeBoatPaddles(Boat boat, int waterY, double velocity) {
+    float paddleSpeed = Mth.PI / 8.0f;
+    float paddleSoundTime = Mth.PI / 4.0f;
+    for (int i = 0; 2 > i; i++) {
+      if (boat.getPaddleState(i)) {
+        double phase = boat.getRowingTime(i, 1.0f) % (2.0 * Math.PI);
+        if (phase >= paddleSpeed * 0.5f && (paddleSoundTime + paddleSpeed) >= phase) {
+          var rot = boat.getViewVector(1.0f);
+          double px = boat.getX() + (i == 1 ? -rot.z : rot.z);
+          double pz = boat.getZ() + (i == 1 ? rot.x : -rot.x);
+          double toX = px + rot.x * velocity * 2.0;
+          double toZ = pz + rot.z * velocity * 2.0;
+          injectBresenhamSubPixels(
+            Mth.floor(px * 16.0), Mth.floor(pz * 16.0),
+            Mth.floor(toX * 16.0), Mth.floor(toZ * 16.0),
+            waterY, PADDLE_STRENGTH, velocity
+          );
+        }
+      }
+    }
+  }
+
+  private void launchAirSplashDroplets(VoxelBrick surface, double wx, double wz, float speed) {
+    VoxelBrick air = surface.above;
+    if (air == null || !air.isAirBrick) return;
+    int drops = Mth.clamp(Math.round(speed * 18.0f), 4, 18);
+    int seed = Float.floatToRawIntBits((float) wx) ^ Float.floatToRawIntBits((float) wz) ^ tickParity;
+    for (int i = 0; i != drops; i++) {
+      seed = seed * 1664525 + 1013904223;
+      int lx = ((Mth.floor((wx - surface.bx) * 16.0f) + ((seed >>> 8) & 7) - 3) & 15);
+      int lz = ((Mth.floor((wz - surface.bz) * 16.0f) + ((seed >>> 12) & 7) - 3) & 15);
+      int ly = Mth.clamp(1 + ((seed >>> 16) % Math.max(2, Math.round(speed * 12.0f))), 1, 8);
+      int rowIdx = (ly << 4) + lz, bit = 1 << lx;
+      if ((air.solid[rowIdx] & bit) == 0) {
+        air.bits[rowIdx] |= bit; air.foam[rowIdx] |= bit;
+        air.empty = false; air.wakeUp(16);
+      }
+    }
+  }
+
+  private void stepWaveAndVoxelPhysics(ClientLevel level) {
+    if (neighborsDirty) {
+      boolean needsFullTopology = false;
+      for (int i = 0, n = brickList.size(); i != n; i++) {
+        VoxelBrick b = brickList.get(i);
+        if (!b.neighborsLinked) {
+          b.above = getBrick(b.bx, b.by + 1, b.bz);
+          b.below = getBrick(b.bx, b.by - 1, b.bz);
+          b.north = getBrick(b.bx, b.by, b.bz - 1);
+          b.south = getBrick(b.bx, b.by, b.bz + 1);
+          b.west  = getBrick(b.bx - 1, b.by, b.bz);
+          b.east  = getBrick(b.bx + 1, b.by, b.bz);
+          b.neighborsLinked = true;
+        }
+        if (!b.isAirBrick && !OceanWaveMarkerField.applyCachedFieldToBrick(b)) {
+          needsFullTopology = true;
+        }
+      }
+      if (needsFullTopology) {
+        WaterTopologyAnalyzer.analyze(level, brickList, brickMap);
+      }
+      neighborsDirty = false;
+    }
+
+    tickParity = (tickParity + 1) & 3;
+    int[] dirX = { -1, 1, 0, 0 };
+    int swashStep = Math.round(currentTideTime * 6.0f);
+    boolean swashDirty = (swashStep != lastSwashStep);
+    if (swashDirty) lastSwashStep = swashStep;
+
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      VoxelBrick b = brickList.get(i);
+      WakeWaveField wf = b.wakeField;
+      if (wf == null) continue;
+      wf.advance();
+      if (!b.isAirBrick) {
+        if (b.north != null && !b.north.isAirBrick && b.north.wakeField == null && wf.hasNorthEnergy()) { b.north.getOrCreateWakeField(); b.north.wakeUp(10); }
+        if (b.south != null && !b.south.isAirBrick && b.south.wakeField == null && wf.hasSouthEnergy()) { b.south.getOrCreateWakeField(); b.south.wakeUp(10); }
+        if (b.west  != null && !b.west.isAirBrick  && b.west.wakeField  == null && wf.hasWestEnergy())  { b.west.getOrCreateWakeField();  b.west.wakeUp(10); }
+        if (b.east  != null && !b.east.isAirBrick  && b.east.wakeField  == null && wf.hasEastEnergy())  { b.east.getOrCreateWakeField();  b.east.wakeUp(10); }
+      }
+    }
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      VoxelBrick b = brickList.get(i);
+      if (b.wakeField != null) {
+        b.wakeField.syncHalos(
+          b.north != null ? b.north.wakeField : null, b.south != null ? b.south.wakeField : null,
+          b.east  != null ? b.east.wakeField  : null, b.west  != null ? b.west.wakeField  : null
+        );
+      }
+    }
+
+    int baseTop = 14;
+    boolean allowBackwash = AmbianceClientSettings.isBeachBackwashEnabled();
+    boolean allowSplash = AmbianceClientSettings.isSplashDropletsEnabled();
+    for (int i = 0, n = brickList.size(); i != n; i++) {
+      VoxelBrick brick = brickList.get(i);
+      boolean wasAwake = brick.awakeTimer > 0;
+      if (wasAwake) brick.awakeTimer--;
+
+      if (!brick.isAirBrick) {
+        if (brick.basinWakeEnergy > 0.001f) {
+          brick.basinWakeEnergy *= 0.965f;
+          if (0.01f >= brick.basinWakeEnergy) brick.basinWakeEnergy = 0.0f;
+        }
+
+        WakeWaveField wf = brick.wakeField;
+        if (wf != null) {
+          wf.solve(WAKE_ALPHA, WAKE_BETA);
+          if (wf.isQuiet(0.22f)) {
+            brick.wakeField = null; brick.awakeTimer = 0;
+            if (brick.isBeachSwash) {
+              if (brick.hasSwashWater && allowBackwash) brick.tickSwashRetraction(); else brick.clearSwashBits();
+              continue;
+            }
+          } else {
+            brick.wakeUp(6);
+            if (!brick.isBeachSwash) brick.topLayer = baseTop;
+            brick.empty = false;
+            wf.applyToVoxelBrick(brick, brick.topLayer);
+            continue;
+          }
+        }
+
+        if (brick.isBeachSwash) {
+          if (brick.hasSwashWater && brick.swashWetTimer != null) {
+            if (allowBackwash) brick.tickSwashRetraction();
+            else brick.clearSwashBits();
+          } else if (swashDirty) {
+            updateSmoothBeachSwash(brick, currentTideTime);
+          }
+          continue;
+        }
+
+        if (brick.awakeTimer == 0 && !wasAwake && brick.topLayer == baseTop) continue;
+        brick.topLayer = baseTop; brick.empty = false;
+        for (int y = 11; 15 >= y; y++) {
+          int rowBase = y << 4;
+          if (baseTop >= y) {
+            for (int z = 0; 16 != z; z++) { brick.bits[rowBase + z] |= (short) (0xFFFF & ~brick.solid[rowBase + z]); brick.foam[rowBase + z] = 0; }
+          } else {
+            Arrays.fill(brick.bits, rowBase, rowBase + 16, (short) 0); Arrays.fill(brick.foam, rowBase, rowBase + 16, (short) 0);
+          }
+        }
+        continue;
+      }
+
+      if (!allowSplash) {
+        if (!brick.empty) { Arrays.fill(brick.bits, (short) 0); Arrays.fill(brick.foam, (short) 0); brick.empty = true; }
+        brick.awakeTimer = 0; continue;
+      }
+      if (brick.awakeTimer == 0 || brick.empty) continue;
+      boolean anyBit = false;
+      for (int y = 0; 16 != y; y++) {
+        for (int z = 0; 16 != z; z++) {
+          int rowIdx = (y << 4) + z, row = brick.bits[rowIdx] & 0xFFFF;
+          if (row == 0) continue;
+          anyBit = true;
+          if (y > 0) {
+            int belowIdx = ((y - 1) << 4) + z;
+            int fall = row & ~((brick.bits[belowIdx] | brick.solid[belowIdx]) & 0xFFFF);
+            if (fall != 0) {
+              brick.bits[rowIdx] &= ~fall; brick.bits[belowIdx] |= fall;
+              brick.foam[belowIdx] |= (brick.foam[rowIdx] & fall); brick.foam[rowIdx] &= ~fall; row &= ~fall;
+            }
+          } else if (brick.below != null) { brick.bits[rowIdx] = 0; brick.foam[rowIdx] = 0; row = 0; }
+          if (row != 0 && 15 > y) {
+            int d = (y + z + tickParity) & 3;
+            if (dirX[d] != 0) {
+              int shifted = (dirX[d] > 0) ? ((row << 1) & 0xFFFE) : ((row >>> 1) & 0x7FFF);
+              int move = shifted & ~((brick.bits[rowIdx] | brick.solid[rowIdx]) & 0xFFFF);
+              if (move != 0) brick.bits[rowIdx] = (short) ((brick.bits[rowIdx] & ~((dirX[d] > 0) ? (move >>> 1) : (move << 1))) | move);
+            }
+          }
+        }
+      }
+      brick.empty = !anyBit;
+    }
+  }
+
+  public static void updateSmoothBeachSwash(VoxelBrick brick, float timeSeconds) {
+    if (!brick.isBeachSwash) return;
+
+    VoxelBrick waterAdj = (brick.north != null && !brick.north.isAirBrick && !brick.north.isBeachSwash) ? brick.north
+                        : (brick.south != null && !brick.south.isAirBrick && !brick.south.isBeachSwash) ? brick.south
+                        : (brick.east  != null && !brick.east.isAirBrick  && !brick.east.isBeachSwash)  ? brick.east : brick.west;
+    if (waterAdj != null) {
+      WaterWaveRule adjRule = (waterAdj.activeRule != null) ? waterAdj.activeRule : WaterRuleRegistry.resolve(waterAdj);
+      if (!adjRule.allowsBeachSwash(waterAdj)) {
+        brick.clearSwashBits();
+        return;
+      }
+    }
+
+    int swashFloorY = 0;
+    while (14 > swashFloorY && (brick.solid[swashFloorY << 4] & 0xFFFF) == 0xFFFF) swashFloorY++;
+
+    int rBase = swashFloorY << 4;
+    Arrays.fill(brick.bits, rBase, rBase + 16, (short) 0);
+    Arrays.fill(brick.tone0, rBase, rBase + 16, (short) 0);
+    Arrays.fill(brick.tone1, rBase, rBase + 16, (short) 0);
+    Arrays.fill(brick.tone2, rBase, rBase + 16, (short) 0);
+
+    int maxSwash = AmbianceClientSettings.getMaxSwashReachBlocks();
+    if (brick.swashDepth > Math.max(1, Math.min(2, maxSwash))) {
+      brick.hasSwashWater = false;
+      brick.empty = true;
+      return;
+    }
+
+    VoxelBrick sampleBrick = (waterAdj != null) ? waterAdj : brick;
+    boolean anyActive = false;
+    for (int z = 0; z != 16; z++) {
+      float wz = brick.bz + (z + 0.5f) * VOXEL_STEP;
+      float fz = ((z + 0.5f) * VOXEL_STEP) - 0.5f;
+      int rowIdx = rBase + z;
+      int rowBits = 0, rowT1 = 0, rowT2 = 0;
+
+      for (int x = 0; x != 16; x++) {
+        int bit = 1 << x;
+        if ((brick.solid[rowIdx] & bit) != 0) continue;
+
+        float wx = brick.bx + (x + 0.5f) * VOXEL_STEP;
+        float fx = ((x + 0.5f) * VOXEL_STEP) - 0.5f;
+
+        float inlandDist = Math.max(0.0f, (brick.swashDepth - 0.5f) - (fx * brick.shoreDirX + fz * brick.shoreDirZ));
+        float waveH = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, wx, wz, -inlandDist * 0.78f, timeSeconds);
+
+        float runUp = Math.min((float) maxSwash, 0.12f + Math.max(0.0f, waveH + 0.55f) * 0.52f);
+        float margin = runUp - inlandDist;
+        if (margin > 0.0f) {
+          anyActive = true;
+          rowBits |= bit;
+          if (0.14f >= margin) rowT2 |= bit;
+          else if (0.28f >= margin) rowT1 |= bit;
+        }
+      }
+      brick.bits[rowIdx] = (short) rowBits;
+      brick.tone1[rowIdx] = (short) rowT1;
+      brick.tone2[rowIdx] = (short) rowT2;
+    }
+    brick.hasSwashWater = anyActive;
+    brick.empty = !anyActive;
+  }
+
+  private int sampleBorderTideDelta(VoxelBrick currentBrick, VoxelBrick edgeBrick, int nx, int nz, float timeSeconds, boolean deepEnabled) {
+    if (edgeBrick != null) {
+      if (edgeBrick.isAirBrick || edgeBrick.isBeachSwash) return 0;
+      if (edgeBrick.empty) return currentBrick.getDeepTideDelta(tickParity, timeSeconds, deepEnabled);
+      return edgeBrick.canFastRender() ? edgeBrick.getDeepTideDelta(tickParity, timeSeconds, deepEnabled) : 0;
+    }
+    if (!deepEnabled) return 0;
+    float dx = (nx - currentBrick.bx) * currentBrick.shoreDirX;
+    float dz = (nz - currentBrick.bz) * currentBrick.shoreDirZ;
+    float estContour = Math.max(0.0f, currentBrick.baseTidePhase - (dx + dz) * 0.78f);
+    float h = WaterRuleRegistry.evaluateBlendedHeight(currentBrick, nx + 0.5f, nz + 0.5f, estContour, timeSeconds);
+    if (1 >= currentBrick.waterDepth) return (h > 0.72f) ? 1 : 0;
+    return Mth.clamp(Math.round(h), -1, 2);
+  }
+
+  private void emitMergedCalmPatch(
+    VertexConsumer vc, Matrix4f mat, VoxelBrick start,
+    int epoch, WaterTideVolumetricDictionary dict,
+    float fCamX, float fCamY, float fCamZ, int renderStamp
+  ) {
+    boolean deepEnabled = AmbianceClientSettings.isDeepTideEnabled();
+    int tideDelta = start.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled);
+    int maxMerge = AmbianceClientSettings.getCalmPatchMergeSize();
+
+    int maxW = 1;
+    VoxelBrick rowCursor = start.east;
+    while (maxMerge > maxW && rowCursor != null) {
+      if (rowCursor.empty || rowCursor.renderedStamp == renderStamp || !rowCursor.canFastRender()) break;
+      if (rowCursor.biomeRgb != start.biomeRgb || rowCursor.packedLight != start.packedLight) break;
+      if (rowCursor.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) != tideDelta) break;
+      maxW++;
+      rowCursor = rowCursor.east;
+    }
+
+    int maxD = 1;
+    VoxelBrick colHead = start.south;
+    outer:
+    while (maxMerge > maxD && colHead != null) {
+      VoxelBrick cell = colHead;
+      for (int dx = 0; dx != maxW; dx++) {
+        if (cell == null || cell.empty || cell.renderedStamp == renderStamp || !cell.canFastRender()) break outer;
+        if (cell.biomeRgb != start.biomeRgb || cell.packedLight != start.packedLight) break outer;
+        if (cell.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) != tideDelta) break outer;
+        cell = cell.east;
+      }
+      maxD++;
+      colHead = colHead.south;
+    }
+
+    VoxelBrick stampRow = start;
+    for (int dz = 0; dz != maxD && stampRow != null; dz++) {
+      VoxelBrick stampCell = stampRow;
+      for (int dx = 0; dx != maxW && stampCell != null; dx++) {
+        stampCell.renderedStamp = renderStamp;
+        stampCell = stampCell.east;
+      }
+      stampRow = stampRow.south;
+    }
+
+    int topCol = start.cachedBodyCol;
+    if (tideDelta > 0) topCol = start.deepRiseCol;
+    else if (0 > tideDelta) topCol = start.deepSinkCol;
+    else if (start.activeRule != null) {
+      int tint = start.activeRule.evaluateFlowTint(start, start.bx + 0.5f, start.bz + 0.5f, currentTideTime);
+      if (tint > 0) topCol = start.wakePalette[tint];
+    }
+
+    float baseY = start.by - fCamY;
+    float x0 = start.bx - fCamX;
+    float z0 = start.bz - fCamZ;
+    float x1 = x0 + maxW;
+    float z1 = z0 + maxD;
+    float yTop = baseY + (15 + tideDelta) * VOXEL_STEP;
+
+    UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, topCol);
+
+    if (-1 >= tideDelta) return;
+
+    int sideCol = start.cachedSideCol;
+    VoxelBrick westEdge = start;
+    VoxelBrick eastEdge = start;
+    for (int i = 1; i != maxW && eastEdge != null; i++) eastEdge = eastEdge.east;
+
+    for (int dz = 0; dz != maxD; dz++) {
+      float sz0 = z0 + dz, sz1 = sz0 + 1.0f;
+      int wz = start.bz + dz;
+      if (eastEdge != null) {
+        int ed = sampleBorderTideDelta(eastEdge, eastEdge.east, start.bx + maxW, wz, currentTideTime, deepEnabled);
+        if (tideDelta > ed) {
+          float yBot = baseY + (15 + ed) * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, sz1, x1, yTop, sz0, x1, yBot, sz0, x1, yBot, sz1, sideCol);
+        }
+        eastEdge = eastEdge.south;
+      }
+      if (westEdge != null) {
+        int wd = sampleBorderTideDelta(westEdge, westEdge.west, start.bx - 1, wz, currentTideTime, deepEnabled);
+        if (tideDelta > wd) {
+          float yBot = baseY + (15 + wd) * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, yTop, sz0, x0, yTop, sz1, x0, yBot, sz1, x0, yBot, sz0, sideCol);
+        }
+        westEdge = westEdge.south;
+      }
+    }
+
+    VoxelBrick northEdge = start;
+    VoxelBrick southEdge = start;
+    for (int i = 1; i != maxD && southEdge != null; i++) southEdge = southEdge.south;
+
+    for (int dx = 0; dx != maxW; dx++) {
+      float sx0 = x0 + dx, sx1 = sx0 + 1.0f;
+      int wx = start.bx + dx;
+      if (southEdge != null) {
+        int sd = sampleBorderTideDelta(southEdge, southEdge.south, wx, start.bz + maxD, currentTideTime, deepEnabled);
+        if (tideDelta > sd) {
+          float yBot = baseY + (15 + sd) * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, sx0, yTop, z1, sx1, yTop, z1, sx1, yBot, z1, sx0, yBot, z1, sideCol);
+        }
+        southEdge = southEdge.east;
+      }
+      if (northEdge != null) {
+        int nd = sampleBorderTideDelta(northEdge, northEdge.north, wx, start.bz - 1, currentTideTime, deepEnabled);
+        if (tideDelta > nd) {
+          float yBot = baseY + (15 + nd) * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, sx1, yTop, z0, sx0, yTop, z0, sx0, yBot, z0, sx1, yBot, z0, sideCol);
+        }
+        northEdge = northEdge.east;
+      }
+    }
+  }
+
+  private void emitRowSideRuns(VertexConsumer vc, Matrix4f mat, int mask, float baseX, float vy0, float vy1, float fz, boolean isNorth, int col) {
+    while (mask != 0) {
+      int x0 = Integer.numberOfTrailingZeros(mask);
+      int shifted = mask >>> x0;
+      int w = Integer.numberOfTrailingZeros(~shifted);
+      int spanMask = ((w == 16) ? 0xFFFF : ((1 << w) - 1)) << x0;
+      mask &= ~spanMask;
+      float fx0 = baseX + x0 * VOXEL_STEP, fx1 = fx0 + w * VOXEL_STEP;
+      if (isNorth) {
+        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx1, vy1, fz, fx0, vy1, fz, fx0, vy0, fz, fx1, vy0, fz, col);
+      } else {
+        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx0, vy1, fz, fx1, vy1, fz, fx1, vy0, fz, fx0, vy0, fz, col);
+      }
+    }
+  }
+
+  private void emitBrickGreedyMesh(VertexConsumer vc, Matrix4f mat, VoxelBrick brick, float baseX, float baseY, float baseZ) {
+    boolean isAir = brick.isAirBrick;
+    boolean isSwash = brick.isBeachSwash;
+    int minY = (isAir || isSwash) ? 0 : 13;
+    int maxY = isSwash ? 2 : 16;
+    int[] palette = brick.wakePalette;
+    int sideCol = isSwash ? palette[2] : brick.cachedSideCol;
+
+    for (int y = minY; y != maxY; y++) {
+      float vy = baseY + (y + 1) * VOXEL_STEP;
+      int rowOffset = y << 4;
+      int[] expMask = new int[16];
+      boolean any = false;
+      for (int z = 0; z != 16; z++) {
+        int row = brick.bits[rowOffset + z] & 0xFFFF;
+        int above = (15 > y) ? ((brick.bits[((y + 1) << 4) + z] | brick.solid[((y + 1) << 4) + z]) & 0xFFFF) : 0;
+        int exp = row & ~above;
+        expMask[z] = exp;
+        if (exp != 0) any = true;
+      }
+      if (!any) continue;
+
+      for (int z = 0; z != 16; z++) {
+        int mask = expMask[z];
+        int b0 = brick.tone0[rowOffset + z] & 0xFFFF;
+        int b1 = brick.tone1[rowOffset + z] & 0xFFFF;
+        int b2 = brick.tone2[rowOffset + z] & 0xFFFF;
+        while (mask != 0) {
+          int x0 = Integer.numberOfTrailingZeros(mask);
+          int bit0 = 1 << x0;
+          int tone = isAir ? 6 : (((b0 & bit0) != 0 ? 1 : 0) | ((b1 & bit0) != 0 ? 2 : 0) | ((b2 & bit0) != 0 ? 4 : 0));
+          int w = 1;
+          while (16 > (x0 + w)) {
+            int b = 1 << (x0 + w);
+            if ((mask & b) == 0) break;
+            int t = isAir ? 6 : (((b0 & b) != 0 ? 1 : 0) | ((b1 & b) != 0 ? 2 : 0) | ((b2 & b) != 0 ? 4 : 0));
+            if (t != tone) break;
+            w++;
+          }
+          int spanMask = ((w == 16) ? 0xFFFF : ((1 << w) - 1)) << x0;
+          int exp0 = ((tone & 1) != 0) ? spanMask : 0;
+          int exp1 = ((tone & 2) != 0) ? spanMask : 0;
+          int exp2 = ((tone & 4) != 0) ? spanMask : 0;
+          int d = 1;
+          while (16 > (z + d)) {
+            int nz = rowOffset + z + d;
+            if ((expMask[z + d] & spanMask) != spanMask) break;
+            if (!isAir && ((brick.tone0[nz] & spanMask) != exp0 || (brick.tone1[nz] & spanMask) != exp1 || (brick.tone2[nz] & spanMask) != exp2)) break;
+            expMask[z + d] &= ~spanMask;
+            d++;
+          }
+          expMask[z] &= ~spanMask;
+          float fx0 = baseX + x0 * VOXEL_STEP, fx1 = fx0 + w * VOXEL_STEP;
+          float fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx1, vy, fz1, fx0, vy, fz1, fx0, vy, fz0, fx1, vy, fz0, palette[tone]);
+          mask = expMask[z];
+        }
+      }
+    }
+
+    int sideStartY = (isAir || isSwash) ? 0 : 14;
+    int[] westByZ = new int[16], eastByZ = new int[16];
+    boolean deepEnabled = AmbianceClientSettings.isDeepTideEnabled();
+
+    for (int y = sideStartY; y != maxY; y++) {
+      float vy0 = baseY + y * VOXEL_STEP, vy1 = vy0 + VOXEL_STEP;
+      int rowOffset = y << 4;
+      boolean anyWE = false;
+
+      int northBorderOcc = 0;
+      if (brick.north != null && !brick.north.isAirBrick) {
+        if (brick.north.isBeachSwash) northBorderOcc = brick.north.bits[rowOffset + 15] & 0xFFFF;
+        else if (brick.north.canFastRender()) northBorderOcc = ((14 + brick.north.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y) ? 0xFFFF : 0;
+        else northBorderOcc = (brick.north.bits[rowOffset + 15] | brick.north.solid[rowOffset + 15]) & 0xFFFF;
+      }
+
+      int southBorderOcc = 0;
+      if (brick.south != null && !brick.south.isAirBrick) {
+        if (brick.south.isBeachSwash) southBorderOcc = brick.south.bits[rowOffset] & 0xFFFF;
+        else if (brick.south.canFastRender()) southBorderOcc = ((14 + brick.south.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y) ? 0xFFFF : 0;
+        else southBorderOcc = (brick.south.bits[rowOffset] | brick.south.solid[rowOffset]) & 0xFFFF;
+      }
+
+      boolean westFastClosed = false, westHasBits = false;
+      if (brick.west != null && !brick.west.isAirBrick) {
+        if (!brick.west.isBeachSwash && brick.west.canFastRender()) westFastClosed = (14 + brick.west.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y;
+        else westHasBits = true;
+      }
+
+      boolean eastFastClosed = false, eastHasBits = false;
+      if (brick.east != null && !brick.east.isAirBrick) {
+        if (!brick.east.isBeachSwash && brick.east.canFastRender()) eastFastClosed = (14 + brick.east.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y;
+        else eastHasBits = true;
+      }
+
+      for (int z = 0; z != 16; z++) {
+        int row = brick.bits[rowOffset + z] & 0xFFFF;
+        if (row == 0) { westByZ[z] = 0; eastByZ[z] = 0; continue; }
+        int nOcc = (z > 0) ? ((brick.bits[rowOffset + z - 1] | brick.solid[rowOffset + z - 1]) & 0xFFFF) : northBorderOcc;
+        int sOcc = (15 > z) ? ((brick.bits[rowOffset + z + 1] | brick.solid[rowOffset + z + 1]) & 0xFFFF) : southBorderOcc;
+        emitRowSideRuns(vc, mat, row & ~nOcc, baseX, vy0, vy1, baseZ + z * VOXEL_STEP, true, sideCol);
+        emitRowSideRuns(vc, mat, row & ~sOcc, baseX, vy0, vy1, baseZ + (z + 1) * VOXEL_STEP, false, sideCol);
+
+        boolean wClosed = westHasBits ? (((brick.west.bits[rowOffset + z] | brick.west.solid[rowOffset + z]) & 0x8000) != 0) : westFastClosed;
+        boolean eClosed = eastHasBits ? (((brick.east.bits[rowOffset + z] | brick.east.solid[rowOffset + z]) & 1) != 0) : eastFastClosed;
+        westByZ[z] = row & ~(((row << 1) & 0xFFFE) | (wClosed ? 1 : 0));
+        eastByZ[z] = row & ~(((row >>> 1) & 0x7FFF) | (eClosed ? 0x8000 : 0));
+        if ((westByZ[z] | eastByZ[z]) != 0) anyWE = true;
+      }
+      if (!anyWE) continue;
+
+      for (int z = 0; z != 16; z++) {
+        int wm = westByZ[z];
+        while (wm != 0) {
+          int x = Integer.numberOfTrailingZeros(wm), bit = 1 << x, d = 1;
+          while (16 > (z + d) && (westByZ[z + d] & bit) != 0) { westByZ[z + d] &= ~bit; d++; }
+          westByZ[z] &= ~bit;
+          float fx = baseX + x * VOXEL_STEP, fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx, vy1, fz0, fx, vy1, fz1, fx, vy0, fz1, fx, vy0, fz0, sideCol);
+          wm = westByZ[z];
+        }
+        int em = eastByZ[z];
+        while (em != 0) {
+          int x = Integer.numberOfTrailingZeros(em), bit = 1 << x, d = 1;
+          while (16 > (z + d) && (eastByZ[z + d] & bit) != 0) { eastByZ[z + d] &= ~bit; d++; }
+          eastByZ[z] &= ~bit;
+          float fx = baseX + (x + 1) * VOXEL_STEP, fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx, vy1, fz1, fx, vy1, fz0, fx, vy0, fz0, fx, vy0, fz1, sideCol);
+          em = eastByZ[z];
+        }
+      }
+    }
+  }
+
+  private static final class WakeWaveField {
+    float[] u0 = new float[324];
+    float[] u1 = new float[324];
+    float[] u2 = new float[324];
+    final float[] initialValues = new float[324];
+
+    void advance() {
+      for (int z = 1; 16 >= z; z++) {
+        int r = z * 18;
+        for (int x = 1; 16 >= x; x++) {
+          int i = r + x;
+          u0[i] += initialValues[i];
+          initialValues[i] = 0.0f;
+          u2[i] = u1[i];
+          u1[i] = u0[i];
+        }
+      }
+    }
+
+    boolean hasNorthEnergy() {
+      for (int x = 1; 16 >= x; x++) if (Math.abs(u1[18 + x]) > 0.35f) return true;
+      return false;
+    }
+
+    boolean hasSouthEnergy() {
+      for (int x = 1; 16 >= x; x++) if (Math.abs(u1[16 * 18 + x]) > 0.35f) return true;
+      return false;
+    }
+
+    boolean hasWestEnergy() {
+      for (int z = 1; 16 >= z; z++) if (Math.abs(u1[z * 18 + 1]) > 0.35f) return true;
+      return false;
+    }
+
+    boolean hasEastEnergy() {
+      for (int z = 1; 16 >= z; z++) if (Math.abs(u1[z * 18 + 16]) > 0.35f) return true;
+      return false;
+    }
+
+    void syncHalos(WakeWaveField north, WakeWaveField south, WakeWaveField east, WakeWaveField west) {
+      for (int x = 1; 16 >= x; x++) {
+        u1[x] = (north != null) ? north.u1[16 * 18 + x] : 0.0f;
+        u1[17 * 18 + x] = (south != null) ? south.u1[18 + x] : 0.0f;
+        u2[x] = (north != null) ? north.u2[16 * 18 + x] : 0.0f;
+        u2[17 * 18 + x] = (south != null) ? south.u2[18 + x] : 0.0f;
+      }
+      for (int z = 1; 16 >= z; z++) {
+        int r = z * 18;
+        u1[r] = (west != null) ? west.u1[r + 16] : 0.0f;
+        u1[r + 17] = (east != null) ? east.u1[r + 1] : 0.0f;
+        u2[r] = (west != null) ? west.u2[r + 16] : 0.0f;
+        u2[r + 17] = (east != null) ? east.u2[r + 1] : 0.0f;
+      }
+      u1[0] = (north != null && west != null) ? north.u1[16 * 18 + 16] : 0.0f;
+      u1[17] = (north != null && east != null) ? north.u1[16 * 18 + 1] : 0.0f;
+      u1[17 * 18] = (south != null && west != null) ? south.u1[18 + 16] : 0.0f;
+      u1[17 * 18 + 17] = (south != null && east != null) ? south.u1[18 + 1] : 0.0f;
+    }
+
+    void solve(float alpha, float beta) {
+      for (int z = 1; 16 >= z; z++) {
+        int rAbove = (z - 1) * 18;
+        int r = z * 18;
+        int rBelow = (z + 1) * 18;
+        for (int x = 1; 16 >= x; x++) {
+          int i = r + x;
+          float center = u1[i];
+          float val =
+          0.5f * u1[rAbove + x] +
+          0.25f * u1[rAbove + x + 1] +
+          0.5f * u1[i + 1] +
+          0.25f * u1[rBelow + x + 1] +
+          0.5f * u1[rBelow + x] +
+          0.25f * u1[rBelow + x - 1] +
+          0.5f * u1[i - 1] +
+          0.25f * u1[rAbove + x - 1] -
+          3.0f * center;
+          u0[i] = (alpha * val + 2.0f * center - u2[i]) * beta;
+        }
+      }
+    }
+
+    boolean isQuiet(float eps) {
+      for (int z = 1; 16 >= z; z++) {
+        int r = z * 18;
+        for (int x = 1; 16 >= x; x++) {
+          int i = r + x;
+          if (Math.abs(u0[i]) > eps || Math.abs(u1[i]) > eps || Math.abs(initialValues[i]) > 0.01f) return false;
+        }
+      }
+      return true;
+    }
+
+    void applyToVoxelBrick(VoxelBrick brick, int baseTop) {
+      int minClearY = brick.isBeachSwash ? 0 : 13;
+      int maxClearY = 15;
+      for (int y = minClearY; maxClearY >= y; y++) {
+        int rBase = y << 4;
+        Arrays.fill(brick.bits, rBase, rBase + 16, (short) 0);
+        Arrays.fill(brick.tone0, rBase, rBase + 16, (short) 0);
+        Arrays.fill(brick.tone1, rBase, rBase + 16, (short) 0);
+        Arrays.fill(brick.tone2, rBase, rBase + 16, (short) 0);
+      }
+
+      boolean isSwash = brick.isBeachSwash;
+      boolean allowBackwash = isSwash && AmbianceClientSettings.isBeachBackwashEnabled();
+      byte[] prevHeights = brick.prevColTop;
+      byte[] wetTimers = allowBackwash ? brick.swashWetTimer : null;
+      boolean anySwashActive = false;
+
+      int swashFloorY = 0;
+      if (isSwash) {
+        while (14 > swashFloorY && (brick.solid[swashFloorY << 4] & 0xFFFF) == 0xFFFF) swashFloorY++;
+      }
+
+      for (int z = 0; z != 16; z++) {
+        int wRow = (z + 1) * 18, cellRow = z << 4;
+        float fz = ((z + 0.5f) * VOXEL_STEP) - 0.5f;
+        for (int x = 0; x != 16; x++) {
+          int wIdx = wRow + x + 1, cellIdx = cellRow + x;
+          float waveEqAvg = (u0[wIdx] + u1[wIdx] + u2[wIdx]) * 0.3333f;
+
+          if (isSwash) {
+            boolean activeWake = waveEqAvg > 3.60f;
+            int timer = (allowBackwash && wetTimers != null) ? (wetTimers[cellIdx] & 0xFF) : 0;
+            if (!activeWake && timer == 0) {
+              prevHeights[cellIdx] = (byte) swashFloorY;
+              continue;
+            }
+            anySwashActive = true;
+            if (activeWake) {
+              if (allowBackwash) {
+                if (wetTimers == null) wetTimers = brick.getOrCreateSwashWetTimer();
+                float fx = ((x + 0.5f) * VOXEL_STEP) - 0.5f;
+                float exactInland = Math.max(0.0f, (brick.swashDepth - 0.5f) - (fx * brick.shoreDirX + fz * brick.shoreDirZ));
+                int holdTicks = Mth.clamp(Math.round(76.0f - exactInland * 13.0f), 10, 76);
+                if (holdTicks > timer) {
+                  timer = holdTicks;
+                  wetTimers[cellIdx] = (byte) timer;
+                }
+              }
+            } else {
+              timer--;
+              wetTimers[cellIdx] = (byte) timer;
+            }
+
+            int colTop = activeWake ? Math.min(15, swashFloorY + (waveEqAvg > 7.40f ? 1 : 0)) : swashFloorY;
+            prevHeights[cellIdx] = (byte) colTop;
+
+            int tone;
+            if (activeWake) {
+              tone = (4.55f >= waveEqAvg) ? 4 : ((waveEqAvg > 7.40f) ? 3 : 2);
+            } else {
+              tone = (4 >= timer) ? 4 : ((10 >= timer) ? 2 : 0);
+            }
+
+            int bit = 1 << x;
+            for (int y = swashFloorY; colTop >= y; y++) {
+              int rowIdx = (y << 4) + z;
+              if ((brick.solid[rowIdx] & bit) == 0) {
+                brick.bits[rowIdx] |= bit;
+                if (y == colTop) {
+                  if ((tone & 1) != 0) brick.tone0[rowIdx] |= bit;
+                  if ((tone & 2) != 0) brick.tone1[rowIdx] |= bit;
+                  if ((tone & 4) != 0) brick.tone2[rowIdx] |= bit;
+                }
+              }
+            }
+            continue;
+          }
+
+          int deltaY = (waveEqAvg > 2.60f) ? 1 : ((-2.00f > waveEqAvg) ? -1 : 0);
+          int colTop = Mth.clamp(baseTop + deltaY, 13, 15);
+          int prevTop = prevHeights[cellIdx];
+          prevHeights[cellIdx] = (byte) colTop;
+          int tone = (waveEqAvg > 7.20f) ? 4 : ((waveEqAvg > 4.60f) ? 3 : ((colTop > prevTop || deltaY > 0 || waveEqAvg > 1.50f) ? 2 : ((prevTop > colTop || 0 > deltaY || -1.50f > waveEqAvg) ? 1 : 0)));
+          int bit = 1 << x;
+          for (int y = 13; colTop >= y; y++) {
+            int rowIdx = (y << 4) + z;
+            if ((brick.solid[rowIdx] & bit) == 0) {
+              brick.bits[rowIdx] |= bit;
+              if (y == colTop) {
+                if ((tone & 1) != 0) brick.tone0[rowIdx] |= bit;
+                if ((tone & 2) != 0) brick.tone1[rowIdx] |= bit;
+                if ((tone & 4) != 0) brick.tone2[rowIdx] |= bit;
+              }
+            }
+          }
+        }
+      }
+      if (isSwash) {
+        brick.hasSwashWater = anySwashActive;
+        brick.empty = !anySwashActive;
+      }
+    }
+  }
+
+  public static final class VoxelBrick {
+    public long packedPos;
+    public int bx, by, bz, biomeRgb, packedLight, waterDepth;
+    public boolean isAirBrick, isShore, isBeachSwash;
+    public final short[] bits = new short[256];
+    public final short[] solid = new short[256];
+    public final short[] foam = new short[256];
+    public final short[] tone0 = new short[256];
+    public final short[] tone1 = new short[256];
+    public final short[] tone2 = new short[256];
+    public final byte[] prevColTop = new byte[256];
+    public final int[] wakePalette = new int[7];
+    public VoxelBrick above, below, north, south, west, east;
+    WakeWaveField wakeField;
+    byte[] swashWetTimer;
+    int cachedBodyCol, cachedSideCol;
+    int colorEpoch = -1;
+    int topLayer = -1;
+    public int shoreDist = 8;
+    public float exactShoreDist = 8.0f;
+    public int swashDepth = 0;
+    int waveLockTimer = 0;
+    public float shoreDirX = 0.0f;
+    public float shoreDirZ = 0.0f;
+    public float seabedElevation = 0.0f;
+    public float baseTidePhase = 0.0f;
+    int cachedTideDelta = 0;
+    int tideDeltaStamp = 0;
+    int deepSinkCol, deepRiseCol;
+    int awakeTimer = 0;
+    int renderedStamp = 0;
+    public boolean empty = true;
+    public boolean hasSwashWater = false;
+    public boolean isFarLod = false;
+    public boolean neighborsLinked = false;
+
+    public boolean isOceanBiome = false;
+    public boolean isRiverBiome = false;
+    public boolean isSwampBiome = false;
+    public boolean isCaveWater = false;
+    public boolean isNarrowChannel = false;
+    public boolean isConfluence = false;
+    public int basinSize = 0;
+    public int basinStamp = 0;
+    public float basinCenterX = 0.0f, basinCenterZ = 0.0f;
+    public float flowDirX = 0.0f, flowDirZ = 0.0f;
+    public float basinWakeEnergy = 0.0f;
+    public float basinWakeDirX = 0.0f, basinWakeDirZ = 0.0f;
+    public WaterWaveRule activeRule = null;
+
+    VoxelBrick() {}
+
+    VoxelBrick(int bx, int by, int bz, int biomeRgb, int packedLight, boolean isAirBrick, boolean isShore, boolean isBeachSwash, int waterDepth) {
+      reinit(bx, by, bz, biomeRgb, packedLight, isAirBrick, isShore, isBeachSwash, waterDepth);
+    }
+
+    void reinit(int bx, int by, int bz, int biomeRgb, int packedLight, boolean isAirBrick, boolean isShore, boolean isBeachSwash, int waterDepth) {
+      this.packedPos = BlockPos.asLong(bx, by, bz);
+      this.bx = bx; this.by = by; this.bz = bz;
+      this.biomeRgb = biomeRgb; this.packedLight = packedLight;
+      this.isAirBrick = isAirBrick; this.isShore = isShore; this.isBeachSwash = isBeachSwash;
+      this.waterDepth = waterDepth;
+
+      Arrays.fill(this.bits, (short) 0);
+      Arrays.fill(this.solid, (short) 0);
+      Arrays.fill(this.foam, (short) 0);
+      Arrays.fill(this.tone0, (short) 0);
+      Arrays.fill(this.tone1, (short) 0);
+      Arrays.fill(this.tone2, (short) 0);
+      Arrays.fill(this.prevColTop, (byte) (isAirBrick || isBeachSwash ? 0 : 14));
+      if (this.swashWetTimer != null) Arrays.fill(this.swashWetTimer, (byte) 0);
+
+      this.above = null; this.below = null;
+      this.north = null; this.south = null;
+      this.west = null; this.east = null;
+      this.wakeField = null;
+      this.activeRule = null;
+
+      this.colorEpoch = -1;
+      this.topLayer = -1;
+      this.shoreDist = 8;
+      this.swashDepth = 0;
+      this.basinSize = 0;
+      this.basinStamp = 0;
+      this.cachedTideDelta = 0;
+      this.tideDeltaStamp = 0;
+      this.awakeTimer = 0;
+      this.renderedStamp = 0;
+
+      this.exactShoreDist = 8.0f;
+      this.waveLockTimer = 0;
+      this.shoreDirX = 0.0f;
+      this.shoreDirZ = 0.0f;
+      this.seabedElevation = 0.0f;
+      this.baseTidePhase = 0.0f;
+      this.empty = isAirBrick || isBeachSwash;
+
+      this.basinCenterX = 0.0f;
+      this.basinCenterZ = 0.0f;
+      this.flowDirX = 0.0f;
+      this.flowDirZ = 0.0f;
+      this.basinWakeEnergy = 0.0f;
+      this.basinWakeDirX = 0.0f;
+      this.basinWakeDirZ = 0.0f;
+
+      this.hasSwashWater = false;
+      this.isFarLod = false;
+      this.neighborsLinked = false;
+      this.isOceanBiome = false;
+      this.isRiverBiome = false;
+      this.isSwampBiome = false;
+      this.isCaveWater = false;
+      this.isNarrowChannel = false;
+      this.isConfluence = false;
+    }
+    WakeWaveField getOrCreateWakeField() {
+      if (wakeField == null) {
+        wakeField = new WakeWaveField();
+        Arrays.fill(this.prevColTop, (byte) Math.max(0, this.topLayer));
+      }
+      return wakeField;
+    }
+
+    byte[] getOrCreateSwashWetTimer() {
+      if (swashWetTimer == null) swashWetTimer = new byte[256];
+      return swashWetTimer;
+    }
+
+    public void clearSwashBits() {
+      for (int y = 0; y != 16; y++) {
+        int rBase = y << 4;
+        Arrays.fill(bits, rBase, rBase + 16, (short) 0);
+        Arrays.fill(tone0, rBase, rBase + 16, (short) 0);
+        Arrays.fill(tone1, rBase, rBase + 16, (short) 0);
+        Arrays.fill(tone2, rBase, rBase + 16, (short) 0);
+      }
+      hasSwashWater = false;
+      empty = true;
+    }
+
+    void tickSwashRetraction() {
+      if (swashWetTimer == null) { clearSwashBits(); return; }
+      int swashFloorY = 0;
+      while (14 > swashFloorY && (solid[swashFloorY << 4] & 0xFFFF) == 0xFFFF) swashFloorY++;
+      int rBase = swashFloorY << 4, nextBase = (swashFloorY + 1) << 4;
+      Arrays.fill(bits, rBase, rBase + 16, (short) 0);
+      Arrays.fill(tone0, rBase, rBase + 16, (short) 0);
+      Arrays.fill(tone1, rBase, rBase + 16, (short) 0);
+      Arrays.fill(tone2, rBase, rBase + 16, (short) 0);
+      if (15 >= swashFloorY + 1) {
+        Arrays.fill(bits, nextBase, nextBase + 16, (short) 0);
+        Arrays.fill(tone0, nextBase, nextBase + 16, (short) 0);
+        Arrays.fill(tone1, nextBase, nextBase + 16, (short) 0);
+        Arrays.fill(tone2, nextBase, nextBase + 16, (short) 0);
+      }
+      boolean anyLeft = false;
+      for (int z = 0; z != 16; z++) {
+        int cellRow = z << 4, rowIdx = rBase + z, rowBits = 0, rowTone1 = 0;
+        for (int x = 0; x != 16; x++) {
+          int cellIdx = cellRow + x;
+          int t = swashWetTimer[cellIdx] & 0xFF;
+          if (t == 0) continue;
+          t--;
+          swashWetTimer[cellIdx] = (byte) t;
+          if (t == 0) continue;
+          int bit = 1 << x;
+          if ((solid[rowIdx] & bit) == 0) {
+            anyLeft = true;
+            rowBits |= bit;
+            if (5 >= t) rowTone1 |= bit;
+          }
+        }
+        bits[rowIdx] = (short) rowBits;
+        tone1[rowIdx] = (short) rowTone1;
+      }
+      hasSwashWater = anyLeft;
+      empty = !anyLeft;
+    }
+
+    void refreshColors(WaterTideVolumetricDictionary dict) {
+      int bodyCol = dict.sampleVoxelColorFast(biomeRgb, packedLight, 256, 0, 184);
+      this.cachedBodyCol = bodyCol;
+      this.cachedSideCol = dict.sampleVoxelColorFast(biomeRgb, packedLight, 218, 0, 168);
+      this.deepSinkCol = dict.sampleVoxelColorFast(biomeRgb, packedLight, 224, 0, 178);
+      this.deepRiseCol = dict.sampleVoxelColorFast(biomeRgb, packedLight, 286, 12, 188);
+      int sinkCol = dict.sampleBiomeWakeTintFast(biomeRgb, packedLight, 0x246BCE, 64, 192);
+      int riseCol = dict.sampleBiomeWakeTintFast(biomeRgb, packedLight, 0x9EEEFF, 108, 198);
+      int crestCol = dict.sampleBiomeWakeTintFast(biomeRgb, packedLight, 0xE2FAFF, 178, 220);
+      int foamCol = dict.sampleBiomeWakeTintFast(biomeRgb, packedLight, 0xFAFEFF, 236, 242);
+      this.wakePalette[0] = bodyCol; this.wakePalette[1] = sinkCol; this.wakePalette[2] = riseCol;
+      this.wakePalette[3] = crestCol; this.wakePalette[4] = foamCol; this.wakePalette[5] = foamCol; this.wakePalette[6] = foamCol;
+      this.colorEpoch = dict.getLightingEpoch();
+    }
+
+    void wakeUp(int frames) { if (frames > awakeTimer) awakeTimer = frames; }
+    public boolean isDeepWater() { return waterDepth >= 4 || shoreDist >= 6; }
+
+    int getDeepTideDelta(int frameStamp, float timeSeconds, boolean deepTideEnabled) {
+      if (!deepTideEnabled) return 0;
+      if (tideDeltaStamp == frameStamp) return cachedTideDelta;
+      tideDeltaStamp = frameStamp;
+
+      float h = WaterRuleRegistry.evaluateBlendedHeight(this, bx + 0.5f, bz + 0.5f, baseTidePhase, timeSeconds);
+      if (1 >= waterDepth) {
+        cachedTideDelta = (h > 0.72f) ? 1 : 0;
+      } else {
+        cachedTideDelta = Mth.clamp(Math.round(h), -1, 2);
+      }
+      return cachedTideDelta;
+    }
+
+    boolean canFastRender() {
+      return !isAirBrick && !isBeachSwash && wakeField == null && awakeTimer == 0 && (above == null || above.isAirBrick || above.empty);
+    }
+  }
+}
+
+
