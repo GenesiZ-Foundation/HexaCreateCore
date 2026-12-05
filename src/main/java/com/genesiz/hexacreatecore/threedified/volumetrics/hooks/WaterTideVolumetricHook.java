@@ -259,7 +259,7 @@ public final class WaterTideVolumetricHook {
     }
 
     int promotedCount = 0;
-    int batchLimit = 24;
+    int batchLimit = 8;
     var chunkSource = level.getChunkSource();
     LongArrayList deferredKeys = null;
 
@@ -506,8 +506,6 @@ public final class WaterTideVolumetricHook {
     VOXEL_SIM.markTopologyDirty();
     for (var scan : ACTIVE_VANILLA_CHUNKS.values()) {
       scan.cachedPhaseStep = Integer.MIN_VALUE;
-      scan.cachedOceanQuads = null;
-      scan.cachedOceanQuadLen = 0;
     }
   }
 
