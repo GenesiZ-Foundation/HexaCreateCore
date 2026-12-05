@@ -6,6 +6,9 @@ import net.minecraft.util.Mth;
 
 public final class IsolatedPuddleWaveRule implements WaterWaveRule {
 
+  private static final int EXCLUDED_BIOME_MASK =
+    VoxelBrick.FLAG_OCEAN | VoxelBrick.FLAG_RIVER | VoxelBrick.FLAG_CAVE | VoxelBrick.FLAG_SWAMP;
+
   @Override
   public int priority() {
     return 10;
@@ -13,13 +16,10 @@ public final class IsolatedPuddleWaveRule implements WaterWaveRule {
 
   @Override
   public boolean matches(VoxelBrick brick) {
-    return !brick.isOceanBiome
-      && !brick.isRiverBiome
-      && !brick.isCaveWater
-      && !brick.isSwampBiome
-      && !OceanWaveMarkerField.isOceanReachableChunk(brick.bx >> 4, brick.bz >> 4)
+    return (brick.flags & EXCLUDED_BIOME_MASK) == 0
       && brick.basinSize > 0
-      && 48 > brick.basinSize;
+      && 48 > brick.basinSize
+      && !OceanWaveMarkerField.isOceanReachableChunk(brick.bx >> 4, brick.bz >> 4);
   }
 
   @Override

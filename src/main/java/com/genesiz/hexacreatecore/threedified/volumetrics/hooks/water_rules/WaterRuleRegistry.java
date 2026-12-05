@@ -4,13 +4,20 @@ import com.genesiz.hexacreatecore.threedified.ambiance.AmbianceClientSettings;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick;
 import net.minecraft.util.Mth;
 
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
-import java.util.List;
 
 public final class WaterRuleRegistry {
 
-  private static final List<WaterWaveRule> RULES = new ArrayList<>();
+  private static final int NON_WATER_MASK =
+    VoxelBrick.FLAG_AIR | VoxelBrick.FLAG_SWASH | VoxelBrick.FLAG_EMPTY;
+
+  private static final float INV_PHASE_SCALE = 1.0f / 0.78f;
+  private static final float[] INV_WEIGHT_LUT = {
+    0.0f, 1.0f, 0.5f, 1.0f / 3.0f, 0.25f, 0.2f, 1.0f / 6.0f
+  };
+
+  private static WaterWaveRule[] RULES = new WaterWaveRule[0];
 
   static {
     register(new CaveWaterRule());
@@ -24,52 +31,49 @@ public final class WaterRuleRegistry {
   private WaterRuleRegistry() {}
 
   public static void register(WaterWaveRule rule) {
-    RULES.add(rule);
-    RULES.sort(Comparator.comparingInt(WaterWaveRule::priority).reversed());
+    WaterWaveRule[] next = Arrays.copyOf(RULES, RULES.length + 1);
+    next[RULES.length] = rule;
+    Arrays.sort(next, Comparator.comparingInt(WaterWaveRule::priority).reversed());
+    RULES = next;
   }
 
   public static WaterWaveRule resolve(VoxelBrick brick) {
-    for (int i = 0, n = RULES.size(); i != n; i++) {
-      WaterWaveRule r = RULES.get(i);
+    WaterWaveRule[] rules = RULES;
+    for (int i = 0, n = rules.length; i != n; i++) {
+      WaterWaveRule r = rules[i];
       if (r.matches(brick)) {
         brick.activeRule = r;
         return r;
       }
     }
-    WaterWaveRule fallback = RULES.get(RULES.size() - 1);
+    WaterWaveRule fallback = rules[rules.length - 1];
     brick.activeRule = fallback;
     return fallback;
   }
 
   public static float sampleSmoothShoreDist(VoxelBrick brick, float contourPhase) {
     if (0.0f > contourPhase) {
-      return contourPhase / 0.78f;
+      return contourPhase * INV_PHASE_SCALE;
     }
     float sum = brick.exactShoreDist * 2.0f;
-    float weight = 2.0f;
-    if (brick.north != null && !brick.north.isAirBrick) { sum += brick.north.exactShoreDist; weight += 1.0f; }
-    if (brick.south != null && !brick.south.isAirBrick) { sum += brick.south.exactShoreDist; weight += 1.0f; }
-    if (brick.west  != null && !brick.west.isAirBrick)  { sum += brick.west.exactShoreDist;  weight += 1.0f; }
-    if (brick.east  != null && !brick.east.isAirBrick)  { sum += brick.east.exactShoreDist;  weight += 1.0f; }
-    return sum / weight;
+    int w = 2;
+    VoxelBrick n = brick.north; if (n != null && (n.flags & VoxelBrick.FLAG_AIR) == 0) { sum += n.exactShoreDist; w++; }
+    VoxelBrick s = brick.south; if (s != null && (s.flags & VoxelBrick.FLAG_AIR) == 0) { sum += s.exactShoreDist; w++; }
+    VoxelBrick we = brick.west; if (we != null && (we.flags & VoxelBrick.FLAG_AIR) == 0) { sum += we.exactShoreDist; w++; }
+    VoxelBrick ea = brick.east; if (ea != null && (ea.flags & VoxelBrick.FLAG_AIR) == 0) { sum += ea.exactShoreDist; w++; }
+    return sum * INV_WEIGHT_LUT[w];
   }
 
   public static float sampleSmoothDepth(VoxelBrick brick) {
-    float sum = brick.waterDepth * 2.0f;
-    float weight = 2.0f;
-    if (brick.north != null && !brick.north.isAirBrick) { sum += brick.north.waterDepth; weight += 1.0f; }
-    if (brick.south != null && !brick.south.isAirBrick) { sum += brick.south.waterDepth; weight += 1.0f; }
-    if (brick.west  != null && !brick.west.isAirBrick)  { sum += brick.west.waterDepth;  weight += 1.0f; }
-    if (brick.east  != null && !brick.east.isAirBrick)  { sum += brick.east.waterDepth;  weight += 1.0f; }
-    return sum / weight;
+    int sum = brick.waterDepth << 1;
+    int w = 2;
+    VoxelBrick n = brick.north; if (n != null && (n.flags & VoxelBrick.FLAG_AIR) == 0) { sum += n.waterDepth; w++; }
+    VoxelBrick s = brick.south; if (s != null && (s.flags & VoxelBrick.FLAG_AIR) == 0) { sum += s.waterDepth; w++; }
+    VoxelBrick we = brick.west; if (we != null && (we.flags & VoxelBrick.FLAG_AIR) == 0) { sum += we.waterDepth; w++; }
+    VoxelBrick ea = brick.east; if (ea != null && (ea.flags & VoxelBrick.FLAG_AIR) == 0) { sum += ea.waterDepth; w++; }
+    return sum * INV_WEIGHT_LUT[w];
   }
 
-  /**
-   * Continuous wave carrier shared by all water bodies:
-   * - Waves always travel toward the nearest land (decreasing shoreDist as time advances).
-   * - Deep water (5+) has wide, long, organically curved swells.
-   * - Near-shore (2-4) and shore (0-1) compress smoothly into smaller, tighter contour waves.
-   */
   public static float evaluateCarrierWave(
     VoxelBrick brick, float wx, float wz, float contourPhase,
     float timeSeconds, float ampMultiplier, float speedMultiplier, float flowPhaseShift
@@ -81,21 +85,18 @@ public final class WaterRuleRegistry {
     float d = sampleSmoothShoreDist(brick, contourPhase);
     float depth = sampleSmoothDepth(brick);
 
-    // Gentle low-frequency warp in open water that fades to 0 at the shoreline so waves hug beaches cleanly
-    float offshoreMask = Mth.clamp(d / 14.0f, 0.0f, 1.0f);
+    float offshoreMask = Mth.clamp(d * (1.0f / 14.0f), 0.0f, 1.0f);
     float organicWarp = (Mth.sin(wx * 0.065f + wz * 0.055f) * 1.15f
                        + Mth.cos(wx * 0.045f - wz * 0.075f) * 0.95f) * offshoreMask;
     float effectiveD = d + organicWarp;
 
-    // Monotonic wavelength stretch: tight near shore (0.62), wide & long in deep water (0.26)
     float nearPart = Math.min(effectiveD, 6.0f);
     float deepPart = Math.max(0.0f, effectiveD - 6.0f);
     float phase = nearPart * 0.62f + deepPart * 0.26f + flowPhaseShift + t * 1.35f;
 
-    // Smooth amplitude scaling by true depth: Red (0-1) = 0.68, Green (2-4) = 1.02, Purple (5+) = 1.62
-    float depthNorm = Mth.clamp((depth - 1.0f) / 4.0f, 0.0f, 1.0f);
+    float depthNorm = Mth.clamp((depth - 1.0f) * 0.25f, 0.0f, 1.0f);
     float smoothDepthNorm = depthNorm * depthNorm * (3.0f - 2.0f * depthNorm);
-    float amp = Mth.lerp(smoothDepthNorm, 0.68f, 1.62f);
+    float amp = 0.68f + 0.94f * smoothDepthNorm;
 
     return (Mth.sin(phase) * amp + 0.28f) * ampScale;
   }
@@ -108,34 +109,25 @@ public final class WaterRuleRegistry {
 
     VoxelBrick n = brick.north;
     VoxelBrick s = brick.south;
-    VoxelBrick w = brick.west;
-    VoxelBrick e = brick.east;
-    if ((n == null || n.activeRule == selfRule || n.isAirBrick || n.isBeachSwash || n.empty)
-      && (s == null || s.activeRule == selfRule || s.isAirBrick || s.isBeachSwash || s.empty)
-      && (w == null || w.activeRule == selfRule || w.isAirBrick || w.isBeachSwash || w.empty)
-      && (e == null || e.activeRule == selfRule || e.isAirBrick || e.isBeachSwash || e.empty)) {
+    VoxelBrick we = brick.west;
+    VoxelBrick ea = brick.east;
+
+    boolean nBlend = n != null && (n.flags & NON_WATER_MASK) == 0 && n.activeRule != null && n.activeRule != selfRule;
+    boolean sBlend = s != null && (s.flags & NON_WATER_MASK) == 0 && s.activeRule != null && s.activeRule != selfRule;
+    boolean wBlend = we != null && (we.flags & NON_WATER_MASK) == 0 && we.activeRule != null && we.activeRule != selfRule;
+    boolean eBlend = ea != null && (ea.flags & NON_WATER_MASK) == 0 && ea.activeRule != null && ea.activeRule != selfRule;
+
+    if (!nBlend && !sBlend && !wBlend && !eBlend) {
       return selfH;
     }
 
-    float totalWeight = 2.0f;
+    int totalWeight = 2;
     float weightedSum = selfH * 2.0f;
-    if (n != null && !n.isAirBrick && !n.isBeachSwash && !n.empty && n.activeRule != null && n.activeRule != selfRule) {
-      weightedSum += n.activeRule.evaluateHeight(n, wx, wz, n.baseTidePhase, timeSeconds);
-      totalWeight += 1.0f;
-    }
-    if (s != null && !s.isAirBrick && !s.isBeachSwash && !s.empty && s.activeRule != null && s.activeRule != selfRule) {
-      weightedSum += s.activeRule.evaluateHeight(s, wx, wz, s.baseTidePhase, timeSeconds);
-      totalWeight += 1.0f;
-    }
-    if (w != null && !w.isAirBrick && !w.isBeachSwash && !w.empty && w.activeRule != null && w.activeRule != selfRule) {
-      weightedSum += w.activeRule.evaluateHeight(w, wx, wz, w.baseTidePhase, timeSeconds);
-      totalWeight += 1.0f;
-    }
-    if (e != null && !e.isAirBrick && !e.isBeachSwash && !e.empty && e.activeRule != null && e.activeRule != selfRule) {
-      weightedSum += e.activeRule.evaluateHeight(e, wx, wz, e.baseTidePhase, timeSeconds);
-      totalWeight += 1.0f;
-    }
-    return weightedSum / totalWeight;
+    if (nBlend) { weightedSum += n.activeRule.evaluateHeight(n, wx, wz, n.baseTidePhase, timeSeconds); totalWeight++; }
+    if (sBlend) { weightedSum += s.activeRule.evaluateHeight(s, wx, wz, s.baseTidePhase, timeSeconds); totalWeight++; }
+    if (wBlend) { weightedSum += we.activeRule.evaluateHeight(we, wx, wz, we.baseTidePhase, timeSeconds); totalWeight++; }
+    if (eBlend) { weightedSum += ea.activeRule.evaluateHeight(ea, wx, wz, ea.baseTidePhase, timeSeconds); totalWeight++; }
+    return weightedSum * INV_WEIGHT_LUT[totalWeight];
   }
 }
 

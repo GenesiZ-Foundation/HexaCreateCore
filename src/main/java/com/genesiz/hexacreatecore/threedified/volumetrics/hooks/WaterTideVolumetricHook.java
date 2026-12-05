@@ -41,37 +41,21 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class WaterTideVolumetricHook {
 
   private static final WaterTideVoxelSimulator VOXEL_SIM = new WaterTideVoxelSimulator();
-  private static final ConcurrentHashMap<Long, WaterTideVoxelSimulator.ChunkScanResult> ACTIVE_VANILLA_CHUNKS = new ConcurrentHashMap<>(512);
+  private static final ConcurrentHashMap<Long, WaterTideVoxelSimulator.ChunkScanResult> ACTIVE_VANILLA_CHUNKS = new ConcurrentHashMap<>(256);
   private static final List<WaterTideVoxelSimulator.ChunkScanResult> RENDERABLE_QUAD_CHUNKS = new ArrayList<>(256);
-  private static final LongOpenHashSet FAR_LOD_CHUNKS = new LongOpenHashSet(512);
-  private static final LongOpenHashSet DIRTY_VANILLA_CHUNKS = new LongOpenHashSet(64);
-  private static final LongOpenHashSet PENDING_PROMOTION_SET = new LongOpenHashSet(256);
-  private static final LongArrayList PENDING_PROMOTION_QUEUE = new LongArrayList(256);
+  private static final LongOpenHashSet FAR_LOD_CHUNKS = new LongOpenHashSet(256);
+  private static final LongOpenHashSet DIRTY_VANILLA_CHUNKS = new LongOpenHashSet(32);
+  private static final LongOpenHashSet PENDING_PROMOTION_SET = new LongOpenHashSet(128);
+  private static final LongArrayList PENDING_PROMOTION_QUEUE = new LongArrayList(128);
   private static final BlockPos.MutableBlockPos LIGHT_PROBE = new BlockPos.MutableBlockPos();
-  private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet(128);
-  private static final Long2IntOpenHashMap DELAYED_DIRTY_SECTIONS = new Long2IntOpenHashMap(128);
-  private static final ConcurrentHashMap<Long, Long> SECTION_MESH_STATUS = new ConcurrentHashMap<>(256);
-  private static final Set<Long> TRACKED_SECTIONS = ConcurrentHashMap.newKeySet(512);
+  private static final LongOpenHashSet PENDING_DIRTY_SECTIONS = new LongOpenHashSet(64);
+  private static final Long2IntOpenHashMap DELAYED_DIRTY_SECTIONS = new Long2IntOpenHashMap(64);
+  private static final Set<Long> TRACKED_SECTIONS = ConcurrentHashMap.newKeySet(256);
 
-  // Reusable scratch buffers for 10 Hz ocean quad updates (zero heap allocations)
-  private static final int[] OCEAN_RING_DELTAS = new int[256];
-  private static final boolean[] OCEAN_RING_USED = new boolean[256];
-  private static final FloatArrayList OCEAN_QUAD_SCRATCH = new FloatArrayList(256);
-  private static final OceanAndCoastWaveRule FAR_OCEAN_RULE = new OceanAndCoastWaveRule();
-  private static final WaterTideVoxelSimulator.VoxelBrick FAR_OCEAN_BRICK = new WaterTideVoxelSimulator.VoxelBrick();
+  private static final ThreadLocal<byte[]> TLS_RING_DELTAS = ThreadLocal.withInitial(() -> new byte[256]);
+    private static final ThreadLocal<boolean[]> TLS_RING_USED = ThreadLocal.withInitial(() -> new boolean[256]);
+  private static final ThreadLocal<FloatArrayList> TLS_QUAD_SCRATCH = ThreadLocal.withInitial(() -> new FloatArrayList(256));
 
-  static {
-    FAR_OCEAN_BRICK.isOceanBiome = true;
-    FAR_OCEAN_BRICK.waterDepth = 5;
-    FAR_OCEAN_BRICK.exactShoreDist = 28.0f;
-    FAR_OCEAN_BRICK.shoreDirX = 0.7071f;
-    FAR_OCEAN_BRICK.shoreDirZ = 0.7071f;
-  }
-
-
-  private static volatile Thread mainRenderThread = null;
-  private static volatile int renderFrameCount = 0;
-  private static volatile LongSet activeRenderedSections = LongSets.EMPTY_SET;
   private static volatile int activeSectionRevision = 1;
 
   private static ClientLevel cachedLevel = null;
@@ -99,16 +83,9 @@ public final class WaterTideVolumetricHook {
     int wy = BlockPos.getY(pos);
     int wz = BlockPos.getZ(pos);
     WaterTideVoxelSimulator.ChunkScanResult scan = ACTIVE_VANILLA_CHUNKS.get((((long) (wx >> 4)) << 32) ^ ((wz >> 4) & 0xFFFFFFFFL));
-    boolean suppressed = (scan != null && scan.isSuppressedAt(wx, wy, wz, pos));
-    if (Thread.currentThread() != mainRenderThread) {
-      long secKey = SectionPos.blockToSection(pos);
-      if (TRACKED_SECTIONS.contains(secKey)) {
-        long packedStatus = (suppressed ? 1L : 0L) | (((long) (renderFrameCount + 1)) << 1);
-        SECTION_MESH_STATUS.put(secKey, packedStatus);
-      }
-    }
-    return suppressed;
+    return scan != null && scan.isSuppressedAt(wx, wy, wz, pos);
   }
+
   public static void clear() {
     VOXEL_SIM.clear();
     WaterTideVolumetricDictionary.INSTANCE.invalidateSample();
@@ -120,10 +97,8 @@ public final class WaterTideVolumetricHook {
     PENDING_PROMOTION_QUEUE.clear();
     PENDING_DIRTY_SECTIONS.clear();
     DELAYED_DIRTY_SECTIONS.clear();
-    SECTION_MESH_STATUS.clear();
     if (!TRACKED_SECTIONS.isEmpty()) {
       TRACKED_SECTIONS.clear();
-      activeRenderedSections = LongSets.EMPTY_SET;
       activeSectionRevision++;
     }
     cachedLevel = null;
@@ -372,9 +347,6 @@ public final class WaterTideVolumetricHook {
     PoseStack poseStack, MultiBufferSource bufferSource, ClientLevel level,
     Camera camera, float partialTick, float timeSeconds
   ) {
-    if (mainRenderThread == null) mainRenderThread = Thread.currentThread();
-    renderFrameCount++;
-
     float rawTideRadius = AmbianceClientSettings.getTideRadius();
     if (rawTideRadius <= 0.0f || !level.dimensionType().hasSkyLight()) {
       if (!ACTIVE_VANILLA_CHUNKS.isEmpty()) {
@@ -500,7 +472,6 @@ public final class WaterTideVolumetricHook {
     RenderSystem.enableCull();
   }
 
-
   private static void emitFallbackFarQuads(
     VertexConsumer vc, Matrix4f mat, WaterTideVoxelSimulator.ChunkScanResult scan,
     int baseX, float wy, int baseZ, int biome, int light,
@@ -508,12 +479,17 @@ public final class WaterTideVolumetricHook {
   ) {
     float[] fq = scan.farQuads;
     if (fq != null && fq.length >= 8) {
+      int lastB = Integer.MIN_VALUE, lastL = Integer.MIN_VALUE, lastCol = 0;
       for (int i = 0, n = fq.length; (n - 7) > i; i += 8) {
         int b = Float.floatToRawIntBits(fq[i + 5]), l = Float.floatToRawIntBits(fq[i + 6]);
-        int col = dict.sampleVoxelColorFast(b, l, 256, 0, 184);
+        if (b != lastB || l != lastL) {
+          lastB = b;
+          lastL = l;
+          lastCol = dict.sampleVoxelColorFast(b, l, 256, 0, 184);
+        }
         float x0 = fq[i] - fCamX, yTop = (fq[i + 1] - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = fq[i + 2] - fCamZ;
         float x1 = fq[i + 3] - fCamX, z1 = fq[i + 4] - fCamZ;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, col);
+        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, lastCol);
       }
       return;
     }
@@ -523,9 +499,6 @@ public final class WaterTideVolumetricHook {
   }
 
 
-  private static final ThreadLocal<int[]> TLS_RING_DELTAS = ThreadLocal.withInitial(() -> new int[256]);
-  private static final ThreadLocal<boolean[]> TLS_RING_USED = ThreadLocal.withInitial(() -> new boolean[256]);
-  private static final ThreadLocal<FloatArrayList> TLS_QUAD_SCRATCH = ThreadLocal.withInitial(() -> new FloatArrayList(256));
 
   private static void scheduleAsyncOceanQuadsUpdate(
     WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
@@ -560,15 +533,16 @@ public final class WaterTideVolumetricHook {
     int[] cellLight = scan.farLight;
     boolean hasTerrainMask = (cellWy != null);
 
+    int cachedBiome = biome;
+    int cachedLight = light;
     int colSink = dict.sampleVoxelColorFast(biome, light, 224, 0, 178);
     int colBody = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
     int colRise = dict.sampleVoxelColorFast(biome, light, 286, 12, 188);
     int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
 
-    int[] ringDeltas = TLS_RING_DELTAS.get();
-    boolean[] ringUsed = TLS_RING_USED.get();
+    byte[] ringDeltas = TLS_RING_DELTAS.get();
     FloatArrayList scratch = TLS_QUAD_SCRATCH.get();
-    Arrays.fill(ringUsed, false);
+    long used0 = 0L, used1 = 0L, used2 = 0L, used3 = 0L;
 
     for (int lz = 0; lz != 16; lz++) {
       int rBase = lz << 4;
@@ -581,7 +555,7 @@ public final class WaterTideVolumetricHook {
         }
         float wx = baseX + lx + 0.5f;
         float h = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(cx, cz, wx, wz, 1.0f, 5, t, waveAmp);
-        ringDeltas[idx] = (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
+        ringDeltas[idx] = (byte) ((h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0)));
       }
     }
 
@@ -593,7 +567,10 @@ public final class WaterTideVolumetricHook {
       for (int lx = 0; lx != 16; lx++) {
         int idx = rBase + lx;
         int delta = ringDeltas[idx];
-        if (delta == -99 || ringUsed[idx]) continue;
+        int wIdx = idx >>> 6;
+        long bit = 1L << (idx & 63);
+        long uWord = (wIdx == 0) ? used0 : ((wIdx == 1) ? used1 : ((wIdx == 2) ? used2 : used3));
+        if (delta == -99 || (uWord & bit) != 0L) continue;
 
         int cWy = hasTerrainMask ? cellWy[idx] : (int) wy;
         int cBiome = hasTerrainMask ? cellBiome[idx] : biome;
@@ -602,7 +579,10 @@ public final class WaterTideVolumetricHook {
         int w = 1;
         while (16 > (lx + w)) {
           int nIdx = idx + w;
-          if (ringUsed[nIdx] || ringDeltas[nIdx] != delta) break;
+          int nw = nIdx >>> 6;
+          long nBit = 1L << (nIdx & 63);
+          long nu = (nw == 0) ? used0 : ((nw == 1) ? used1 : ((nw == 2) ? used2 : used3));
+          if ((nu & nBit) != 0L || ringDeltas[nIdx] != delta) break;
           if (hasTerrainMask && (cellWy[nIdx] != cWy || cellBiome[nIdx] != cBiome || cellLight[nIdx] != cLight)) break;
           w++;
         }
@@ -613,7 +593,10 @@ public final class WaterTideVolumetricHook {
           int nrBase = (lz + d) << 4;
           for (int dx = 0; dx != w; dx++) {
             int nIdx = nrBase + lx + dx;
-            if (ringUsed[nIdx] || ringDeltas[nIdx] != delta) break outer;
+            int nw = nIdx >>> 6;
+            long nBit = 1L << (nIdx & 63);
+            long nu = (nw == 0) ? used0 : ((nw == 1) ? used1 : ((nw == 2) ? used2 : used3));
+            if ((nu & nBit) != 0L || ringDeltas[nIdx] != delta) break outer;
             if (hasTerrainMask && (cellWy[nIdx] != cWy || cellBiome[nIdx] != cBiome || cellLight[nIdx] != cLight)) break outer;
           }
           d++;
@@ -621,16 +604,24 @@ public final class WaterTideVolumetricHook {
 
         for (int dz = 0; dz != d; dz++) {
           int nrBase = (lz + dz) << 4;
-          for (int dx = 0; dx != w; dx++) ringUsed[nrBase + lx + dx] = true;
+          for (int dx = 0; dx != w; dx++) {
+            int sIdx = nrBase + lx + dx;
+            int sw = sIdx >>> 6;
+            long sBit = 1L << (sIdx & 63);
+            if (sw == 0) used0 |= sBit; else if (sw == 1) used1 |= sBit; else if (sw == 2) used2 |= sBit; else used3 |= sBit;
+          }
         }
 
-        int topCol = hasTerrainMask
-        ? ((delta > 0) ? dict.sampleVoxelColorFast(cBiome, cLight, 286, 12, 188)
-        : ((0 > delta) ? dict.sampleVoxelColorFast(cBiome, cLight, 224, 0, 178)
-        : dict.sampleVoxelColorFast(cBiome, cLight, 256, 0, 184)))
-        : ((delta > 0) ? colRise : ((0 > delta) ? colSink : colBody));
-        int sCol = hasTerrainMask ? dict.sampleVoxelColorFast(cBiome, cLight, 218, 0, 168) : sideCol;
+        if (cBiome != cachedBiome || cLight != cachedLight) {
+          cachedBiome = cBiome;
+          cachedLight = cLight;
+          colSink = dict.sampleVoxelColorFast(cBiome, cLight, 224, 0, 178);
+          colBody = dict.sampleVoxelColorFast(cBiome, cLight, 256, 0, 184);
+          colRise = dict.sampleVoxelColorFast(cBiome, cLight, 286, 12, 188);
+          sideCol = dict.sampleVoxelColorFast(cBiome, cLight, 218, 0, 168);
+        }
 
+        int topCol = (delta > 0) ? colRise : ((0 > delta) ? colSink : colBody);
         float wx0 = baseX + lx, wz0 = baseZ + lz, wx1 = wx0 + w, wz1 = wz0 + d;
         float yTop = cWy + (14 + delta) * step;
 
@@ -639,8 +630,7 @@ public final class WaterTideVolumetricHook {
         scratch.add(Float.intBitsToFloat(topCol)); scratch.add(Float.intBitsToFloat(0));
 
         if (-1 >= delta) continue;
-
-        for (int dz = 0; dz != d; ) {
+                for (int dz = 0; dz != d; ) {
           int ed = sampleRingCellAsync(ringDeltas, lx + w, lz + dz, wx1, wz0 + dz, t, waveAmp);
           int eBot = (delta > ed) ? Math.max(-1, ed) : 99;
           int run = 1;
@@ -653,7 +643,7 @@ public final class WaterTideVolumetricHook {
             float yBot = cWy + (14 + eBot) * step;
             scratch.add(wx1); scratch.add(yTop); scratch.add(wz0 + dz);
             scratch.add(wx1); scratch.add(yBot); scratch.add(wz0 + dz + run);
-            scratch.add(Float.intBitsToFloat(sCol)); scratch.add(Float.intBitsToFloat(2));
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(2));
           }
           dz += run;
         }
@@ -670,7 +660,7 @@ public final class WaterTideVolumetricHook {
             float yBot = cWy + (14 + wBot) * step;
             scratch.add(wx0); scratch.add(yTop); scratch.add(wz0 + dz);
             scratch.add(wx0); scratch.add(yBot); scratch.add(wz0 + dz + run);
-            scratch.add(Float.intBitsToFloat(sCol)); scratch.add(Float.intBitsToFloat(1));
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(1));
           }
           dz += run;
         }
@@ -687,7 +677,7 @@ public final class WaterTideVolumetricHook {
             float yBot = cWy + (14 + sBot) * step;
             scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz1);
             scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz1);
-            scratch.add(Float.intBitsToFloat(sCol)); scratch.add(Float.intBitsToFloat(4));
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(4));
           }
           dx += run;
         }
@@ -704,7 +694,7 @@ public final class WaterTideVolumetricHook {
             float yBot = cWy + (14 + nBot) * step;
             scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz0);
             scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz0);
-            scratch.add(Float.intBitsToFloat(sCol)); scratch.add(Float.intBitsToFloat(3));
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(3));
           }
           dx += run;
         }
@@ -722,7 +712,7 @@ public final class WaterTideVolumetricHook {
     scan.backOceanQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[Math.max(needed, 256)];
   }
 
-  private static int sampleRingCellAsync(int[] ringDeltas, int lx, int lz, float wx, float wz, float t, float waveAmp) {
+  private static int sampleRingCellAsync(byte[] ringDeltas, int lx, int lz, float wx, float wz, float t, float waveAmp) {
     if (lx >= 0 && 16 > lx && lz >= 0 && 16 > lz) return ringDeltas[(lz << 4) + lx];
     int cx = Mth.floor(wx) >> 4;
     int cz = Mth.floor(wz) >> 4;
