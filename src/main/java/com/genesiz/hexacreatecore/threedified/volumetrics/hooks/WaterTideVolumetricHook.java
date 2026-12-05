@@ -259,7 +259,9 @@ public final class WaterTideVolumetricHook {
     }
 
     int promotedCount = 0;
-    int batchLimit = 8;
+    int freshScanCount = 0;
+    int batchLimit = 24;
+    int maxFreshScansPerTick = 3;
     var chunkSource = level.getChunkSource();
     LongArrayList deferredKeys = null;
 
@@ -292,15 +294,22 @@ public final class WaterTideVolumetricHook {
         }
 
         if (scan == null) {
+          if (freshScanCount >= maxFreshScansPerTick) {
+            if (deferredKeys == null) deferredKeys = new LongArrayList(32);
+            deferredKeys.add(key);
+            continue;
+          }
+
           LevelChunk vanillaChunk = chunkSource.getChunkNow(cx, cz);
           if (vanillaChunk == null) {
-            if (deferredKeys == null) deferredKeys = new LongArrayList(16);
+            if (deferredKeys == null) deferredKeys = new LongArrayList(32);
             deferredKeys.add(key);
             continue;
           }
 
           DIRTY_VANILLA_CHUNKS.remove(key);
           promotedCount++;
+          freshScanCount++;
 
           if (wantFullDetail) {
             long existingMask = OceanWaveMarkerField.getChunkMask(vanillaChunk.getPos().x, vanillaChunk.getPos().z);
@@ -348,157 +357,6 @@ public final class WaterTideVolumetricHook {
     if (evictedAny || promotedCount > 0) rebuildRenderableQuadList();
     if (sectionsChanged) activeSectionRevision++;
     flushPendingSectionRebuilds(8);
-  }
-
-  private static void updateCachedOceanQuads(
-    WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
-    float wy, int biome, int light, float timeSeconds, WaterTideVolumetricDictionary dict
-  ) {
-    int baseX = og[0], baseZ = og[1];
-    FAR_OCEAN_BRICK.bx = baseX;
-    FAR_OCEAN_BRICK.bz = baseZ;
-    int colSink = dict.sampleVoxelColorFast(biome, light, 224, 0, 178);
-    int colBody = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-    int colRise = dict.sampleVoxelColorFast(biome, light, 286, 12, 188);
-    int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
-
-    Arrays.fill(OCEAN_RING_USED, false);
-    for (int lz = 0; lz != 16; lz++) {
-      int rBase = lz << 4;
-      float wz = baseZ + lz + 0.5f;
-      for (int lx = 0; lx != 16; lx++) {
-        float wx = baseX + lx + 0.5f;
-        float h = FAR_OCEAN_RULE.evaluateHeight(FAR_OCEAN_BRICK, wx, wz, 1.0f, timeSeconds);
-        OCEAN_RING_DELTAS[rBase + lx] = (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
-      }
-    }
-
-    OCEAN_QUAD_SCRATCH.clear();
-    float step = WaterTideVoxelSimulator.VOXEL_STEP;
-
-    for (int lz = 0; lz != 16; lz++) {
-      int rBase = lz << 4;
-      for (int lx = 0; lx != 16; lx++) {
-        int idx = rBase + lx;
-        if (OCEAN_RING_USED[idx]) continue;
-        int delta = OCEAN_RING_DELTAS[idx];
-
-        int w = 1;
-        while (16 > (lx + w) && !OCEAN_RING_USED[idx + w] && OCEAN_RING_DELTAS[idx + w] == delta) w++;
-
-        int d = 1;
-        outer:
-        while (16 > (lz + d)) {
-          int nrBase = (lz + d) << 4;
-          for (int dx = 0; dx != w; dx++) {
-            if (OCEAN_RING_USED[nrBase + lx + dx] || OCEAN_RING_DELTAS[nrBase + lx + dx] != delta) break outer;
-          }
-          d++;
-        }
-
-        for (int dz = 0; dz != d; dz++) {
-          int nrBase = (lz + dz) << 4;
-          for (int dx = 0; dx != w; dx++) OCEAN_RING_USED[nrBase + lx + dx] = true;
-        }
-
-        int col = (delta > 0) ? colRise : ((0 > delta) ? colSink : colBody);
-        float wx0 = baseX + lx, wz0 = baseZ + lz, wx1 = wx0 + w, wz1 = wz0 + d;
-        float yTop = wy + (15 + delta) * step;
-
-        OCEAN_QUAD_SCRATCH.add(wx0); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz0);
-        OCEAN_QUAD_SCRATCH.add(wx1); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz1);
-        OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(col)); OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(0));
-
-        if (-1 >= delta) continue;
-
-        for (int dz = 0; dz != d; ) {
-          int ed = sampleRingCell(OCEAN_RING_DELTAS, lx + w, lz + dz, wx1, wz0 + dz, timeSeconds);
-          int eBot = (delta > ed) ? ed : 99;
-          int run = 1;
-          while (d > (dz + run)) {
-            int nd = sampleRingCell(OCEAN_RING_DELTAS, lx + w, lz + dz + run, wx1, wz0 + dz + run, timeSeconds);
-            if (((delta > nd) ? nd : 99) != eBot) break;
-            run++;
-          }
-          if (eBot != 99) {
-            float yBot = wy + (15 + eBot) * step;
-            OCEAN_QUAD_SCRATCH.add(wx1); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz0 + dz);
-            OCEAN_QUAD_SCRATCH.add(wx1); OCEAN_QUAD_SCRATCH.add(yBot); OCEAN_QUAD_SCRATCH.add(wz0 + dz + run);
-            OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(sideCol)); OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(1));
-          }
-          dz += run;
-        }
-
-        for (int dz = 0; dz != d; ) {
-          int wd = sampleRingCell(OCEAN_RING_DELTAS, lx - 1, lz + dz, wx0 - 1, wz0 + dz, timeSeconds);
-          int wBot = (delta > wd) ? wd : 99;
-          int run = 1;
-          while (d > (dz + run)) {
-            int nd = sampleRingCell(OCEAN_RING_DELTAS, lx - 1, lz + dz + run, wx0 - 1, wz0 + dz + run, timeSeconds);
-            if (((delta > nd) ? nd : 99) != wBot) break;
-            run++;
-          }
-          if (wBot != 99) {
-            float yBot = wy + (15 + wBot) * step;
-            OCEAN_QUAD_SCRATCH.add(wx0); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz0 + dz);
-            OCEAN_QUAD_SCRATCH.add(wx0); OCEAN_QUAD_SCRATCH.add(yBot); OCEAN_QUAD_SCRATCH.add(wz0 + dz + run);
-            OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(sideCol)); OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(2));
-          }
-          dz += run;
-        }
-
-        for (int dx = 0; dx != w; ) {
-          int sd = sampleRingCell(OCEAN_RING_DELTAS, lx + dx, lz + d, wx0 + dx, wz1, timeSeconds);
-          int sBot = (delta > sd) ? sd : 99;
-          int run = 1;
-          while (w > (dx + run)) {
-            int nd = sampleRingCell(OCEAN_RING_DELTAS, lx + dx + run, lz + d, wx0 + dx + run, wz1, timeSeconds);
-            if (((delta > nd) ? nd : 99) != sBot) break;
-            run++;
-          }
-          if (sBot != 99) {
-            float yBot = wy + (15 + sBot) * step;
-            OCEAN_QUAD_SCRATCH.add(wx0 + dx); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz1);
-            OCEAN_QUAD_SCRATCH.add(wx0 + dx + run); OCEAN_QUAD_SCRATCH.add(yBot); OCEAN_QUAD_SCRATCH.add(wz1);
-            OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(sideCol)); OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(3));
-          }
-          dx += run;
-        }
-
-        for (int dx = 0; dx != w; ) {
-          int nd0 = sampleRingCell(OCEAN_RING_DELTAS, lx + dx, lz - 1, wx0 + dx, wz0 - 1, timeSeconds);
-          int nBot = (delta > nd0) ? nd0 : 99;
-          int run = 1;
-          while (w > (dx + run)) {
-            int nd = sampleRingCell(OCEAN_RING_DELTAS, lx + dx + run, lz - 1, wx0 + dx + run, wz0 - 1, timeSeconds);
-            if (((delta > nd) ? nd : 99) != nBot) break;
-            run++;
-          }
-          if (nBot != 99) {
-            float yBot = wy + (15 + nBot) * step;
-            OCEAN_QUAD_SCRATCH.add(wx0 + dx); OCEAN_QUAD_SCRATCH.add(yTop); OCEAN_QUAD_SCRATCH.add(wz0);
-            OCEAN_QUAD_SCRATCH.add(wx0 + dx + run); OCEAN_QUAD_SCRATCH.add(yBot); OCEAN_QUAD_SCRATCH.add(wz0);
-            OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(sideCol)); OCEAN_QUAD_SCRATCH.add(Float.intBitsToFloat(4));
-          }
-          dx += run;
-        }
-      }
-    }
-
-    int needed = OCEAN_QUAD_SCRATCH.size();
-    if (scan.cachedOceanQuads == null || needed > scan.cachedOceanQuads.length) {
-      scan.cachedOceanQuads = new float[Math.max(needed, 256)];
-    }
-    System.arraycopy(OCEAN_QUAD_SCRATCH.elements(), 0, scan.cachedOceanQuads, 0, needed);
-    scan.cachedOceanQuadLen = needed;
-  }
-
-  private static int sampleRingCell(int[] ringDeltas, int lx, int lz, float wx, float wz, float timeSeconds) {
-    if (lx >= 0 && 16 > lx && lz >= 0 && 16 > lz) return ringDeltas[(lz << 4) + lx];
-    FAR_OCEAN_BRICK.bx = Mth.floor(wx);
-    FAR_OCEAN_BRICK.bz = Mth.floor(wz);
-    float h = FAR_OCEAN_RULE.evaluateHeight(FAR_OCEAN_BRICK, wx + 0.5f, wz + 0.5f, 1.0f, timeSeconds);
-    return (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
   }
 
   public static void onFlowFieldUpdated() {
@@ -570,6 +428,12 @@ public final class WaterTideVolumetricHook {
     float wakeMult = AmbianceClientSettings.getPlayerWakeMultiplier();
     boolean hasWake = AmbiancePlayerWake.valid && wakeMult > 0.0f;
 
+    Vector3f lookVec = camera.getLookVector();
+    float lookX = lookVec.x, lookZ = lookVec.z;
+    float lookLen = Mth.sqrt(lookX * lookX + lookZ * lookZ);
+    if (lookLen > 1.0e-4f) { lookX /= lookLen; lookZ /= lookLen; }
+    boolean cullBehind = (lookLen > 0.25f) && (camera.getXRot() > -65.0f);
+
     RenderSystem.enableDepthTest();
     RenderSystem.enableBlend();
     RenderSystem.defaultBlendFunc();
@@ -580,19 +444,14 @@ public final class WaterTideVolumetricHook {
     VertexConsumer vc = bufferSource.getBuffer(RawGeometry.AMBIANCE_VOLUMETRIC);
     VOXEL_SIM.stepAndRenderAll(
       vc, mat, level, camPos.x, camPos.y, camPos.z,
+      lookX, lookZ, cullBehind,
       centerCx, centerCz, activeChunkRadius,
       tideOffset, timeSeconds, hasWake,
       (float) AmbiancePlayerWake.posX, (float) AmbiancePlayerWake.posY, (float) AmbiancePlayerWake.posZ,
       AmbiancePlayerWake.horizSpeed * wakeMult, dict
     );
 
-    Vector3f lookVec = camera.getLookVector();
-    float lookX = lookVec.x, lookZ = lookVec.z;
-    float lookLen = Mth.sqrt(lookX * lookX + lookZ * lookZ);
-    if (lookLen > 1.0e-4f) { lookX /= lookLen; lookZ /= lookLen; }
-    boolean cullBehind = (lookLen > 0.25f) && (camera.getXRot() > -65.0f);
-
-    boolean deepEnabled = AmbianceClientSettings.isDeepTideEnabled();
+    boolean deepEnabled = OceanAndCoastWaveRule.frameDeepEnabled;
     int phaseStep = Math.round(timeSeconds * 10.0f);
     float fCamX = (float) camPos.x, fCamY = (float) camPos.y, fCamZ = (float) camPos.z;
     float maxRingDist = Math.max(128.0f, (float) AmbianceClientSettings.getWaterDetailDistMeters());
@@ -610,15 +469,20 @@ public final class WaterTideVolumetricHook {
         boolean inRingRange = deepEnabled && (maxRingDistSq >= (dxChunk * dxChunk + dzChunk * dzChunk));
         if (!inRingRange) {
           int col = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-          float x0 = baseX - fCamX, yTop = (wy - fCamY) + 15.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = baseZ - fCamZ;
+          float x0 = baseX - fCamX, yTop = (wy - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = baseZ - fCamZ;
           UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0 + 16.0f, yTop, z0 + 16.0f, x0, yTop, z0 + 16.0f, x0, yTop, z0, x0 + 16.0f, yTop, z0, col);
           continue;
         }
         if (scan.cachedPhaseStep != phaseStep || scan.cachedOceanQuads == null) {
-          scan.cachedPhaseStep = phaseStep;
-          updateCachedOceanQuads(scan, og, wy, biome, light, phaseStep * 0.1f, dict);
+          scheduleAsyncOceanQuadsUpdate(scan, og, wy, biome, light, phaseStep, dict);
         }
         float[] cq = scan.cachedOceanQuads;
+        if (cq == null) {
+          int col = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
+          float x0 = baseX - fCamX, yTop = (wy - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = baseZ - fCamZ;
+          UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0 + 16.0f, yTop, z0 + 16.0f, x0, yTop, z0 + 16.0f, x0, yTop, z0, x0 + 16.0f, yTop, z0, col);
+          continue;
+        }
         for (int i = 0, n = scan.cachedOceanQuadLen; (n - 7) > i; i += 8) {
           int faceType = Float.floatToRawIntBits(cq[i + 7]);
           int col = Float.floatToRawIntBits(cq[i + 6]);
@@ -639,7 +503,7 @@ public final class WaterTideVolumetricHook {
       for (int i = 0, n = fq.length; (n - 7) > i; i += 8) {
         int biome = Float.floatToRawIntBits(fq[i + 5]), light = Float.floatToRawIntBits(fq[i + 6]);
         int col = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-        float x0 = fq[i] - fCamX, yTop = (fq[i + 1] - fCamY) + 15.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = fq[i + 2] - fCamZ;
+        float x0 = fq[i] - fCamX, yTop = (fq[i + 1] - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = fq[i + 2] - fCamZ;
         float x1 = fq[i + 3] - fCamX, z1 = fq[i + 4] - fCamZ;
         UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, col);
       }
@@ -649,4 +513,191 @@ public final class WaterTideVolumetricHook {
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
   }
+
+
+  private static final ThreadLocal<int[]> TLS_RING_DELTAS = ThreadLocal.withInitial(() -> new int[256]);
+  private static final ThreadLocal<boolean[]> TLS_RING_USED = ThreadLocal.withInitial(() -> new boolean[256]);
+  private static final ThreadLocal<FloatArrayList> TLS_QUAD_SCRATCH = ThreadLocal.withInitial(() -> new FloatArrayList(256));
+
+  private static void scheduleAsyncOceanQuadsUpdate(
+    WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
+    float wy, int biome, int light, int targetPhaseStep, WaterTideVolumetricDictionary dict
+  ) {
+    if (scan.oceanUpdateInFlight) return;
+    scan.oceanUpdateInFlight = true;
+    final float waveSpeed = OceanAndCoastWaveRule.frameWaveSpeed;
+    final float waveAmp = OceanAndCoastWaveRule.frameWaveAmp;
+    final float timeSeconds = targetPhaseStep * 0.1f;
+
+    WaterTideVoxelSimulator.submitAsyncRenderTask(() -> {
+      try {
+        updateCachedOceanQuadsAsync(scan, og, wy, biome, light, timeSeconds, waveSpeed, waveAmp, dict);
+        scan.cachedPhaseStep = targetPhaseStep;
+      } finally {
+        scan.oceanUpdateInFlight = false;
+      }
+    });
+  }
+
+  private static void updateCachedOceanQuadsAsync(
+    WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
+    float wy, int biome, int light, float timeSeconds, float waveSpeed, float waveAmp,
+    WaterTideVolumetricDictionary dict
+  ) {
+    int baseX = og[0], baseZ = og[1];
+    int cx = baseX >> 4, cz = baseZ >> 4;
+    float t = timeSeconds * waveSpeed;
+
+    int colSink = dict.sampleVoxelColorFast(biome, light, 224, 0, 178);
+    int colBody = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
+    int colRise = dict.sampleVoxelColorFast(biome, light, 286, 12, 188);
+    int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
+
+    int[] ringDeltas = TLS_RING_DELTAS.get();
+    boolean[] ringUsed = TLS_RING_USED.get();
+    FloatArrayList scratch = TLS_QUAD_SCRATCH.get();
+    Arrays.fill(ringUsed, false);
+
+    for (int lz = 0; lz != 16; lz++) {
+      int rBase = lz << 4;
+      float wz = baseZ + lz + 0.5f;
+      for (int lx = 0; lx != 16; lx++) {
+        float wx = baseX + lx + 0.5f;
+        float h = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(cx, cz, wx, wz, 1.0f, 5, t, waveAmp);
+        ringDeltas[rBase + lx] = (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
+      }
+    }
+
+    scratch.clear();
+    float step = WaterTideVoxelSimulator.VOXEL_STEP;
+
+    for (int lz = 0; lz != 16; lz++) {
+      int rBase = lz << 4;
+      for (int lx = 0; lx != 16; lx++) {
+        int idx = rBase + lx;
+        if (ringUsed[idx]) continue;
+        int delta = ringDeltas[idx];
+
+        int w = 1;
+        while (16 > (lx + w) && !ringUsed[idx + w] && ringDeltas[idx + w] == delta) w++;
+
+        int d = 1;
+        outer:
+        while (16 > (lz + d)) {
+          int nrBase = (lz + d) << 4;
+          for (int dx = 0; dx != w; dx++) {
+            if (ringUsed[nrBase + lx + dx] || ringDeltas[nrBase + lx + dx] != delta) break outer;
+          }
+          d++;
+        }
+
+        for (int dz = 0; dz != d; dz++) {
+          int nrBase = (lz + dz) << 4;
+          for (int dx = 0; dx != w; dx++) ringUsed[nrBase + lx + dx] = true;
+        }
+
+        int col = (delta > 0) ? colRise : ((0 > delta) ? colSink : colBody);
+        float wx0 = baseX + lx, wz0 = baseZ + lz, wx1 = wx0 + w, wz1 = wz0 + d;
+        float yTop = wy + (14 + delta) * step;
+
+        scratch.add(wx0); scratch.add(yTop); scratch.add(wz0);
+        scratch.add(wx1); scratch.add(yTop); scratch.add(wz1);
+        scratch.add(Float.intBitsToFloat(col)); scratch.add(Float.intBitsToFloat(0));
+
+        if (-1 >= delta) continue;
+
+        for (int dz = 0; dz != d; ) {
+          int ed = sampleRingCellAsync(ringDeltas, lx + w, lz + dz, wx1, wz0 + dz, t, waveAmp);
+          int eBot = (delta > ed) ? ed : 99;
+          int run = 1;
+          while (d > (dz + run)) {
+            int nd = sampleRingCellAsync(ringDeltas, lx + w, lz + dz + run, wx1, wz0 + dz + run, t, waveAmp);
+            if (((delta > nd) ? nd : 99) != eBot) break;
+            run++;
+          }
+          if (eBot != 99) {
+            float yBot = wy + (14 + eBot) * step;
+            scratch.add(wx1); scratch.add(yTop); scratch.add(wz0 + dz);
+            scratch.add(wx1); scratch.add(yBot); scratch.add(wz0 + dz + run);
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(2));
+          }
+          dz += run;
+        }
+
+        for (int dz = 0; dz != d; ) {
+          int wd = sampleRingCellAsync(ringDeltas, lx - 1, lz + dz, wx0 - 1, wz0 + dz, t, waveAmp);
+          int wBot = (delta > wd) ? wd : 99;
+          int run = 1;
+          while (d > (dz + run)) {
+            int nd = sampleRingCellAsync(ringDeltas, lx - 1, lz + dz + run, wx0 - 1, wz0 + dz + run, t, waveAmp);
+            if (((delta > nd) ? nd : 99) != wBot) break;
+            run++;
+          }
+          if (wBot != 99) {
+            float yBot = wy + (14 + wBot) * step;
+            scratch.add(wx0); scratch.add(yTop); scratch.add(wz0 + dz);
+            scratch.add(wx0); scratch.add(yBot); scratch.add(wz0 + dz + run);
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(1));
+          }
+          dz += run;
+        }
+
+        for (int dx = 0; dx != w; ) {
+          int sd = sampleRingCellAsync(ringDeltas, lx + dx, lz + d, wx0 + dx, wz1, t, waveAmp);
+          int sBot = (delta > sd) ? sd : 99;
+          int run = 1;
+          while (w > (dx + run)) {
+            int nd = sampleRingCellAsync(ringDeltas, lx + dx + run, lz + d, wx0 + dx + run, wz1, t, waveAmp);
+            if (((delta > nd) ? nd : 99) != sBot) break;
+            run++;
+          }
+          if (sBot != 99) {
+            float yBot = wy + (14 + sBot) * step;
+            scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz1);
+            scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz1);
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(4));
+          }
+          dx += run;
+        }
+
+        for (int dx = 0; dx != w; ) {
+          int nd0 = sampleRingCellAsync(ringDeltas, lx + dx, lz - 1, wx0 + dx, wz0 - 1, t, waveAmp);
+          int nBot = (delta > nd0) ? nd0 : 99;
+          int run = 1;
+          while (w > (dx + run)) {
+            int nd = sampleRingCellAsync(ringDeltas, lx + dx + run, lz - 1, wx0 + dx + run, wz0 - 1, t, waveAmp);
+            if (((delta > nd) ? nd : 99) != nBot) break;
+            run++;
+          }
+          if (nBot != 99) {
+            float yBot = wy + (14 + nBot) * step;
+            scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz0);
+            scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz0);
+            scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(3));
+          }
+          dx += run;
+        }
+      }
+    }
+
+    int needed = scratch.size();
+    float[] dst = scan.backOceanQuads;
+    if (dst == null || needed > dst.length) {
+      dst = new float[Math.max(needed, 256)];
+    }
+    float[] prevFront = scan.cachedOceanQuads;
+    System.arraycopy(scratch.elements(), 0, dst, 0, needed);
+    scan.cachedOceanQuadLen = needed;
+    scan.cachedOceanQuads = dst;
+    scan.backOceanQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[Math.max(needed, 256)];
+  }
+
+  private static int sampleRingCellAsync(int[] ringDeltas, int lx, int lz, float wx, float wz, float t, float waveAmp) {
+    if (lx >= 0 && 16 > lx && lz >= 0 && 16 > lz) return ringDeltas[(lz << 4) + lx];
+    int cx = Mth.floor(wx) >> 4;
+    int cz = Mth.floor(wz) >> 4;
+    float h = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(cx, cz, wx + 0.5f, wz + 0.5f, 1.0f, 5, t, waveAmp);
+    return (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
+  }
+
 }

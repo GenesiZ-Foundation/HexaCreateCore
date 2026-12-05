@@ -9,18 +9,27 @@ import net.minecraft.util.Mth;
 
 public final class WaterTopologyAnalyzer {
   public static void analyze(ClientLevel level, List<VoxelBrick> brickList, Long2ObjectOpenHashMap<VoxelBrick> brickMap) {
-    List<VoxelBrick> coastalBricks = new ArrayList<>(1024);
+    List<VoxelBrick> coastalBricks = new ArrayList<>(512);
+    boolean anyUnresolvedCoastal = false;
 
     for (int i = 0, n = brickList.size(); i != n; i++) {
       VoxelBrick b = brickList.get(i);
       if (!b.neighborsLinked) {
-        b.above = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by + 1, b.bz));
-        b.below = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by - 1, b.bz));
-        b.north = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by, b.bz - 1));
-        b.south = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by, b.bz + 1));
-        b.west  = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx - 1, b.by, b.bz));
-        b.east  = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx + 1, b.by, b.bz));
+        VoxelBrick up = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by + 1, b.bz));
+        VoxelBrick dn = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by - 1, b.bz));
+        VoxelBrick no = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by, b.bz - 1));
+        VoxelBrick so = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx, b.by, b.bz + 1));
+        VoxelBrick we = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx - 1, b.by, b.bz));
+        VoxelBrick ea = brickMap.get(net.minecraft.core.BlockPos.asLong(b.bx + 1, b.by, b.bz));
+
+        b.above = up; if (up != null) up.below = b;
+        b.below = dn; if (dn != null) dn.above = b;
+        b.north = no; if (no != null) no.south = b;
+        b.south = so; if (so != null) so.north = b;
+        b.west  = we; if (we != null) we.east  = b;
+        b.east  = ea; if (ea != null) ea.west  = b;
         b.neighborsLinked = true;
+        b.activeRule = null;
       }
 
       if (b.isAirBrick) continue;
@@ -33,6 +42,16 @@ public final class WaterTopologyAnalyzer {
       }
 
       coastalBricks.add(b);
+      if (b.activeRule == null) {
+        anyUnresolvedCoastal = true;
+      }
+    }
+
+    int mCount = coastalBricks.size();
+    if (mCount == 0 || !anyUnresolvedCoastal) return;
+
+    for (int i = 0; i != mCount; i++) {
+      VoxelBrick b = coastalBricks.get(i);
       if (b.isBeachSwash) {
         b.shoreDist = 0;
         b.exactShoreDist = 0.0f;
@@ -51,11 +70,10 @@ public final class WaterTopologyAnalyzer {
         for (int dx = -4; 4 >= dx; dx++) {
           if (dx == 0 && dz == 0) continue;
           int nx = b.bx + dx, nz = b.bz + dz;
-          if (level != null && !level.hasChunk(nx >> 4, nz >> 4)) continue;
-
           VoxelBrick nb = brickMap.get(net.minecraft.core.BlockPos.asLong(nx, b.by, nz));
           float targetWeight = 0.0f;
           if (nb == null || nb.isAirBrick || nb.isBeachSwash) {
+            if (level != null && !level.hasChunk(nx >> 4, nz >> 4)) continue;
             int d = Math.abs(dx) + Math.abs(dz);
             if (minDist > d) minDist = d;
             targetWeight = 3.0f;
@@ -87,10 +105,7 @@ public final class WaterTopologyAnalyzer {
       }
     }
 
-    int mCount = coastalBricks.size();
-    if (mCount == 0) return;
-
-    for (int pass = 0; 18 > pass; pass++) {
+    for (int pass = 0; 14 > pass; pass++) {
       boolean changed = false;
       for (int i = 0; i != mCount; i++) {
         VoxelBrick b = coastalBricks.get(i);

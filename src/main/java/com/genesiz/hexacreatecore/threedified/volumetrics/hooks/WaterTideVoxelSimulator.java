@@ -104,6 +104,8 @@ public final class WaterTideVoxelSimulator {
   private final BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
   private final BlockPos.MutableBlockPos aboveProbe = new BlockPos.MutableBlockPos();
   private final List<VoxelBrick> activePhysicsBricks = new ArrayList<>(512);
+  private final List<VoxelBrick> dirtyTopologyBricks = new ArrayList<>(1024);
+
 
 
   private static final class BufferedChunkData {
@@ -164,9 +166,11 @@ public final class WaterTideVoxelSimulator {
     public final boolean hasMixedWy;
     public final long suppMask0, suppMask1, suppMask2, suppMask3;
 
-    public int cachedPhaseStep = Integer.MIN_VALUE;
-    public float[] cachedOceanQuads = null;
-    public int cachedOceanQuadLen = 0;
+    public volatile int cachedPhaseStep = Integer.MIN_VALUE;
+    public volatile float[] cachedOceanQuads = null;
+    public volatile int cachedOceanQuadLen = 0;
+    public float[] backOceanQuads = null;
+    public volatile boolean oceanUpdateInFlight = false;
 
     public ChunkScanResult(long[] suppressedPacked, long[] waterSections, long[] dirtySections, float minY, float maxY) {
       this(suppressedPacked, waterSections, dirtySections, minY, maxY, null, null);
@@ -231,6 +235,11 @@ public final class WaterTideVoxelSimulator {
     }
   }
 
+  public static void submitAsyncRenderTask(Runnable task) {
+    WAVE_MESH_EXEC.execute(task);
+  }
+
+
   public void clear() {
     for (int i = 0, n = brickList.size(); i != n; i++) {
       recycleBrick(brickList.get(i));
@@ -240,6 +249,7 @@ public final class WaterTideVoxelSimulator {
     chunkBrickBuffer.clear();
     chunkBatches.clear();
     brickList.clear();
+    dirtyTopologyBricks.clear();
     activePhysicsBricks.clear();
     coastalPulses.clear();
     entityStates.clear();
@@ -304,6 +314,7 @@ public final class WaterTideVoxelSimulator {
       b.listIndex = brickList.size();
       brickList.add(b);
       brickMap.put(b.packedPos, b);
+      dirtyTopologyBricks.add(b);
       chunkList.add(b);
       if (!b.isAirBrick && !b.isBeachSwash) {
         int cell = ((b.bz & 15) << 4) | (b.bx & 15);
@@ -372,36 +383,37 @@ public final class WaterTideVoxelSimulator {
     int seaY = level.getSeaLevel();
     int seaFloorScan = Math.max(level.getMinBuildHeight() + 1, seaY - 16);
 
-    if (pureOceanFastPath) {
-      probe.set(baseX + 8, seaY - 1, baseZ + 8);
-      int avgBiome = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
-      int avgLight = sampleSurfaceLight(level, baseX + 8, seaY - 1, baseZ + 8);
-      if (avgLight == 0) avgLight = 0x00F000F0;
+    int cBiome00 = sampleCornerBiome(level, baseX + 2, seaY - 1, baseZ + 2);
+    int cBiome10 = sampleCornerBiome(level, baseX + 13, seaY - 1, baseZ + 2);
+    int cBiome01 = sampleCornerBiome(level, baseX + 2, seaY - 1, baseZ + 13);
+    int cBiome11 = sampleCornerBiome(level, baseX + 13, seaY - 1, baseZ + 13);
+    int cLight00 = sampleSurfaceLight(level, baseX + 2, seaY - 1, baseZ + 2);
+    int cLight10 = sampleSurfaceLight(level, baseX + 13, seaY - 1, baseZ + 2);
+    int cLight01 = sampleSurfaceLight(level, baseX + 2, seaY - 1, baseZ + 13);
+    int cLight11 = sampleSurfaceLight(level, baseX + 13, seaY - 1, baseZ + 13);
 
+    if (pureOceanFastPath) {
       for (int lz = 0; 16 != lz; lz++) {
         int wz = baseZ + lz;
         int rowBase = lz << 4;
+        boolean south = lz >= 8;
         for (int lx = 0; 16 != lx; lx++) {
           int wx = baseX + lx;
           int wy = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz) - 1;
-          if (wy != seaY - 1) {
-            pureOceanFastPath = false;
-            break;
-          }
+          if (wy != seaY - 1) { pureOceanFastPath = false; break; }
           probe.set(wx, wy, wz);
-          if (!chunk.getBlockState(probe).getFluidState().is(FluidTags.WATER)) {
-            pureOceanFastPath = false;
-            break;
-          }
+          if (!chunk.getBlockState(probe).getFluidState().is(FluidTags.WATER)) { pureOceanFastPath = false; break; }
           if (minY > wy) minY = wy;
           if ((wy + 1) > maxY) maxY = wy + 1;
           SCRATCH_SUPPRESSED.add(BlockPos.asLong(wx, wy, wz));
           recordSections(wx, wy, wz, SCRATCH_WATER_SECS, SCRATCH_DIRTY_SECS);
           int cell = rowBase + lx;
+          boolean east = lx >= 8;
           SCRATCH_WATER_Y[cell] = wy;
           SCRATCH_DEPTH[cell] = 6;
-          SCRATCH_BIOME[cell] = avgBiome;
-          SCRATCH_LIGHT[cell] = avgLight;
+          SCRATCH_BIOME[cell] = south ? (east ? cBiome11 : cBiome01) : (east ? cBiome10 : cBiome00);
+          int l = south ? (east ? cLight11 : cLight01) : (east ? cLight10 : cLight00);
+          SCRATCH_LIGHT[cell] = (l == 0) ? 0x00F000F0 : l;
         }
         if (!pureOceanFastPath) break;
       }
@@ -435,8 +447,10 @@ public final class WaterTideVoxelSimulator {
     for (int lz = 0; 16 != lz; lz++) {
       int wz = baseZ + lz;
       int rowBase = lz << 4;
+      boolean south = lz >= 8;
       for (int lx = 0; 16 != lx; lx++) {
         int wx = baseX + lx;
+        boolean east = lx >= 8;
         int topY = Math.max(seaY + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
         int minScanY = Math.max(level.getMinBuildHeight() + 1, Math.min(seaFloorScan, topY - 40));
 
@@ -458,13 +472,12 @@ public final class WaterTideVoxelSimulator {
                   if (!chunk.getBlockState(aboveProbe).getFluidState().is(FluidTags.WATER)) break;
                   depth++;
                 }
-                int biome = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
-                int light = sampleSurfaceLight(level, wx, wy, wz);
                 int cell = rowBase + lx;
                 SCRATCH_WATER_Y[cell] = wy;
                 SCRATCH_DEPTH[cell] = depth;
-                SCRATCH_BIOME[cell] = biome;
-                SCRATCH_LIGHT[cell] = (light == 0) ? 0x00F000F0 : light;
+                SCRATCH_BIOME[cell] = south ? (east ? cBiome11 : cBiome01) : (east ? cBiome10 : cBiome00);
+                int l = (wy == seaY - 1) ? (south ? (east ? cLight11 : cLight01) : (east ? cLight10 : cLight00)) : sampleSurfaceLight(level, wx, wy, wz);
+                SCRATCH_LIGHT[cell] = (l == 0) ? 0x00F000F0 : l;
               }
             }
             break;
@@ -481,6 +494,23 @@ public final class WaterTideVoxelSimulator {
       return emptyRes;
     }
 
+    buildCoastalAndSwashBricks(level, chunk, cKey, baseX, baseZ, seaY, seaFloorScan, offX, offZ, minY, maxY);
+    neighborsDirty = true;
+    ChunkScanResult res = new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
+    ArrayList<VoxelBrick> created = bricksByChunk.get(cKey);
+    chunkBrickBuffer.put(cKey, new BufferedChunkData(res, created != null ? created.toArray(new VoxelBrick[0]) : new VoxelBrick[0]));
+    return res;
+  }
+
+  private int sampleCornerBiome(ClientLevel level, int wx, int wy, int wz) {
+    probe.set(wx, wy, wz);
+    return BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
+  }
+
+  private void buildCoastalAndSwashBricks(
+    ClientLevel level, LevelChunk chunk, long cKey, int baseX, int baseZ,
+    int seaY, int seaFloorScan, int[] offX, int[] offZ, float minY, float maxY
+  ) {
     int maxSwash = AmbianceClientSettings.isCoastalWavesEnabled() ? AmbianceClientSettings.getMaxSwashReachBlocks() : 0;
     for (int lz = 0; 16 != lz; lz++) {
       int wz = baseZ + lz;
@@ -541,13 +571,8 @@ public final class WaterTideVoxelSimulator {
         }
       }
     }
-
-    neighborsDirty = true;
-    ChunkScanResult res = new ChunkScanResult(SCRATCH_SUPPRESSED.toLongArray(), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(), minY, maxY, null, null);
-    ArrayList<VoxelBrick> created = bricksByChunk.get(cKey);
-    chunkBrickBuffer.put(cKey, new BufferedChunkData(res, created != null ? created.toArray(new VoxelBrick[0]) : new VoxelBrick[0]));
-    return res;
   }
+
 
   public ChunkScanResult scanFarWaterChunk(ClientLevel level, LevelChunk chunk, WaterTideVolumetricDictionary dict) {
     ChunkPos cpos = chunk.getPos();
@@ -693,6 +718,7 @@ public final class WaterTideVoxelSimulator {
     b.listIndex = brickList.size();
     brickMap.put(b.packedPos, b);
     brickList.add(b);
+    dirtyTopologyBricks.add(b);
     if (isBeachSwash) {
       registerActivePhysicsBrick(b);
     }
@@ -738,6 +764,7 @@ public final class WaterTideVoxelSimulator {
   public void stepAndRenderAll(
     VertexConsumer vc, Matrix4f mat, ClientLevel level,
     double camX, double camY, double camZ,
+    float lookX, float lookZ, boolean cullBehind,
     int centerCx, int centerCz, int chunkRadius,
     float tideOffset, float timeSeconds,
     boolean hasWake, float wakeX, float wakeY, float wakeZ, float wakeSpeed,
@@ -746,9 +773,13 @@ public final class WaterTideVoxelSimulator {
     if (brickList.isEmpty()) return;
     com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.syncFrameSettings();
     frameDeepEnabled = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameDeepEnabled;
+    frameWaveStep = Math.round(timeSeconds * 20.0f);
 
     if (neighborsDirty) {
-      WaterTopologyAnalyzer.analyze(level, brickList, brickMap);
+      if (!dirtyTopologyBricks.isEmpty()) {
+        WaterTopologyAnalyzer.analyze(level, dirtyTopologyBricks, brickMap);
+        dirtyTopologyBricks.clear();
+      }
       neighborsDirty = false;
       for (var batch : chunkBatches.values()) batch.metadataDirty = true;
       lastAsyncWaveTick = Long.MIN_VALUE;
@@ -777,7 +808,7 @@ public final class WaterTideVoxelSimulator {
         lastAsyncWaveTick = gameTick;
         lastAsyncLightingEpoch = epoch;
         lastAsyncDeepEnabled = frameDeepEnabled;
-        dispatchAsyncChunkWaveBuild(timeSeconds, frameDeepEnabled, dict);
+        dispatchAsyncChunkWaveBuild(frameWaveStep * 0.05f, frameDeepEnabled, dict);
       }
     }
 
@@ -787,7 +818,7 @@ public final class WaterTideVoxelSimulator {
     for (int i = 0, n = activePhysicsBricks.size(); i != n; i++) {
       VoxelBrick brick = activePhysicsBricks.get(i);
       if (brick.empty || brick.renderedStamp == renderStamp) continue;
-      if (brick.canFastRender() && brick.wakeField == null && brick.waveLockTimer == 0 && brick.awakeTimer == 0) continue;
+      if (brick.canFastRender()) continue;
       if (brick.colorEpoch != epoch) brick.refreshColors(dict);
       brick.renderedStamp = renderStamp;
       emitBrickGreedyMesh(vc, mat, brick, brick.bx - fCamX, brick.by - fCamY, brick.bz - fCamZ);
@@ -795,6 +826,22 @@ public final class WaterTideVoxelSimulator {
 
     for (var batch : chunkBatches.values()) {
       if (batch.activeWaterCount == 0) continue;
+      float dxChunk = ((batch.cx << 4) + 8.0f) - fCamX;
+      float dzChunk = ((batch.cz << 4) + 8.0f) - fCamZ;
+      if (cullBehind && -24.0f > (dxChunk * lookX + dzChunk * lookZ)) continue;
+
+      long hm = batch.holeMask0 | batch.holeMask1 | batch.holeMask2 | batch.holeMask3;
+      if (hm != 0L) {
+        for (int cell = 0; 256 != cell; cell++) {
+          if (!batch.isCellInFrontHole(cell)) continue;
+          VoxelBrick b = batch.surfaceBricks[cell];
+          if (b == null || b.empty || b.renderedStamp == renderStamp) continue;
+          if (b.colorEpoch != epoch) b.refreshColors(dict);
+          b.renderedStamp = renderStamp;
+          emitBrickGreedyMesh(vc, mat, b, b.bx - fCamX, b.by - fCamY, b.bz - fCamZ);
+        }
+      }
+
       float[] quads = batch.frontQuads;
       int len = batch.frontQuadLen;
       if (len >= 8 && quads != null) {
@@ -813,8 +860,10 @@ public final class WaterTideVoxelSimulator {
     }
   }
 
+  private final List<ChunkRenderBatch> reusableBatchSnapshot = new ArrayList<>(512);
+
   private void dispatchAsyncChunkWaveBuild(float timeSeconds, boolean deepEnabled, WaterTideVolumetricDictionary dict) {
-    final List<ChunkRenderBatch> snapshot = new ArrayList<>(chunkBatches.size());
+    reusableBatchSnapshot.clear();
     for (var batch : chunkBatches.values()) {
       if (batch.activeWaterCount == 0) continue;
       if (batch.metadataDirty) {
@@ -853,21 +902,22 @@ public final class WaterTideVoxelSimulator {
           }
         }
       }
-      snapshot.add(batch);
+      reusableBatchSnapshot.add(batch);
     }
 
-    if (snapshot.isEmpty()) {
+    int batchCount = reusableBatchSnapshot.size();
+    if (batchCount == 0) {
       asyncMeshInFlight.set(false);
       return;
     }
 
+    final ChunkRenderBatch[] jobs = reusableBatchSnapshot.toArray(new ChunkRenderBatch[batchCount]);
     final float waveSpeed = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameWaveSpeed;
     final float waveAmp = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameWaveAmp;
-    final int batchCount = snapshot.size();
     final java.util.concurrent.atomic.AtomicInteger remaining = new java.util.concurrent.atomic.AtomicInteger(batchCount);
 
     for (int i = 0; i != batchCount; i++) {
-      final ChunkRenderBatch batch = snapshot.get(i);
+      final ChunkRenderBatch batch = jobs[i];
       WAVE_MESH_EXEC.execute(() -> {
         try {
           buildChunkQuadsAsync(batch, timeSeconds, waveSpeed, waveAmp, deepEnabled, dict);
@@ -884,7 +934,7 @@ public final class WaterTideVoxelSimulator {
     ChunkRenderBatch batch, float timeSeconds, float waveSpeed, float waveAmp,
     boolean deepEnabled, WaterTideVolumetricDictionary dict
   ) {
-    byte[] deltas = batch.workDeltas;
+    byte[] deltas = batch.backDeltas;
     byte[] tints = batch.workTints;
     boolean[] used = batch.workUsed;
     Arrays.fill(used, false);
@@ -913,6 +963,7 @@ public final class WaterTideVoxelSimulator {
       }
     }
 
+    long hm0 = 0L, hm1 = 0L, hm2 = 0L, hm3 = 0L;
     float[] out = batch.backQuads;
     int outLen = 0;
     float wxBase = batch.cx << 4;
@@ -923,9 +974,18 @@ public final class WaterTideVoxelSimulator {
       int rBase = lz << 4;
       for (int lx = 0; 16 != lx; lx++) {
         int idx = rBase + lx;
+        if (!batch.cellHasWater[idx]) continue;
         VoxelBrick sb = batch.surfaceBricks[idx];
-        boolean skipCell = !batch.cellHasWater[idx] || (sb != null && (sb.wakeField != null || sb.waveLockTimer > 0 || sb.awakeTimer > 0));
-        if (skipCell || used[idx]) continue;
+        if (sb != null && !sb.canFastRender()) {
+          int wIdx = idx >>> 6;
+          long bit = 1L << (idx & 63);
+          if (wIdx == 0) hm0 |= bit;
+          else if (wIdx == 1) hm1 |= bit;
+          else if (wIdx == 2) hm2 |= bit;
+          else hm3 |= bit;
+          continue;
+        }
+        if (used[idx]) continue;
         int delta = deltas[idx];
         int tint = tints[idx];
         int biome = batch.cellBiome[idx];
@@ -935,8 +995,7 @@ public final class WaterTideVoxelSimulator {
         while (16 > (lx + w)) {
           int nIdx = idx + w;
           VoxelBrick nb = batch.surfaceBricks[nIdx];
-          boolean nSkip = !batch.cellHasWater[nIdx] || (nb != null && (nb.wakeField != null || nb.waveLockTimer > 0 || nb.awakeTimer > 0));
-          if (nSkip || used[nIdx] || deltas[nIdx] != delta || tints[nIdx] != tint || batch.cellBiome[nIdx] != biome || batch.cellLight[nIdx] != light) break;
+          if (!batch.cellHasWater[nIdx] || (nb != null && !nb.canFastRender()) || used[nIdx] || deltas[nIdx] != delta || tints[nIdx] != tint || batch.cellBiome[nIdx] != biome || batch.cellLight[nIdx] != light) break;
           w++;
         }
 
@@ -947,8 +1006,7 @@ public final class WaterTideVoxelSimulator {
           for (int dx = 0; dx != w; dx++) {
             int nIdx = nrBase + lx + dx;
             VoxelBrick nb = batch.surfaceBricks[nIdx];
-            boolean nSkip = !batch.cellHasWater[nIdx] || (nb != null && (nb.wakeField != null || nb.waveLockTimer > 0 || nb.awakeTimer > 0));
-            if (nSkip || used[nIdx] || deltas[nIdx] != delta || tints[nIdx] != tint || batch.cellBiome[nIdx] != biome || batch.cellLight[nIdx] != light) break outer;
+            if (!batch.cellHasWater[nIdx] || (nb != null && !nb.canFastRender()) || used[nIdx] || deltas[nIdx] != delta || tints[nIdx] != tint || batch.cellBiome[nIdx] != biome || batch.cellLight[nIdx] != light) break outer;
           }
           d++;
         }
@@ -969,128 +1027,134 @@ public final class WaterTideVoxelSimulator {
         float x0 = wxBase + lx, z0 = wzBase + lz, x1 = x0 + w, z1 = z0 + d;
         float yTop = wyBase + (15 + delta) * VOXEL_STEP;
 
-        if ((outLen + 40) > out.length) out = Arrays.copyOf(out, out.length * 2);
-        out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z1;
+        if ((outLen + 160) > out.length) out = Arrays.copyOf(out, out.length * 2);
         out[outLen++] = x0; out[outLen++] = yTop; out[outLen++] = z0;
+        out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z1;
         out[outLen++] = Float.intBitsToFloat(topCol); out[outLen++] = 0.0f;
 
-        if (delta > -1) {
-          int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
-          float yBot = wyBase + (15 + Math.max(-1, delta - 1)) * VOXEL_STEP;
-          if (16 > (lx + w) && (!batch.cellHasWater[rBase + lx + w] || delta > deltas[rBase + lx + w])) {
-            out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z0;
-            out[outLen++] = x1; out[outLen++] = yBot; out[outLen++] = z1;
-            out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(1);
-          }
-          if (lx > 0 && (!batch.cellHasWater[rBase + lx - 1] || delta > deltas[rBase + lx - 1])) {
-            out[outLen++] = x0; out[outLen++] = yTop; out[outLen++] = z1;
-            out[outLen++] = x0; out[outLen++] = yBot; out[outLen++] = z0;
-            out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(2);
-          }
-          if (16 > (lz + d) && (!batch.cellHasWater[((lz + d) << 4) + lx] || delta > deltas[((lz + d) << 4) + lx])) {
-            out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z1;
-            out[outLen++] = x0; out[outLen++] = yBot; out[outLen++] = z1;
-            out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(3);
-          }
-          if (lz > 0 && (!batch.cellHasWater[((lz - 1) << 4) + lx] || delta > deltas[((lz - 1) << 4) + lx])) {
-            out[outLen++] = x0; out[outLen++] = yTop; out[outLen++] = z0;
-            out[outLen++] = x1; out[outLen++] = yBot; out[outLen++] = z0;
-            out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(4);
-          }
-        }
+        if (-1 >= delta) continue;
+        int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
+        outLen = emitBatchSideFaces(batch, deltas, delta, lx, lz, w, d, x0, z0, x1, z1, wyBase, yTop, sideCol, out, outLen);
+        if ((outLen + 160) > out.length) out = Arrays.copyOf(out, out.length * 2);
       }
     }
 
-    batch.backQuads = out;
+    float[] prevFront = batch.frontQuads;
+    byte[] prevDeltas = batch.frontDeltas;
+    batch.holeMask0 = hm0;
+    batch.holeMask1 = hm1;
+    batch.holeMask2 = hm2;
+    batch.holeMask3 = hm3;
+    batch.frontDeltas = deltas;
+    batch.backDeltas = prevDeltas;
     batch.frontQuadLen = outLen;
     batch.frontQuads = out;
+    batch.backQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[Math.max(out.length, 1024)];
+  }
+
+  private int getBatchCommittedDelta(VoxelBrick nb, float syncTime, boolean deepEnabled) {
+    long cKey = (((long) (nb.bx >> 4)) << 32) ^ ((nb.bz >> 4) & 0xFFFFFFFFL);
+    ChunkRenderBatch batch = chunkBatches.get(cKey);
+    if (batch != null && batch.frontQuadLen > 0) {
+      int cell = ((nb.bz & 15) << 4) | (nb.bx & 15);
+      return batch.frontDeltas[cell];
+    }
+    return nb.getDeepTideDelta(frameWaveStep, syncTime, deepEnabled);
   }
 
 
-
-  private void emitFlatChunkBatch(
-    VertexConsumer vc, Matrix4f mat, ArrayList<VoxelBrick> cBricks,
-    int epoch, WaterTideVolumetricDictionary dict,
-    float fCamX, float fCamY, float fCamZ, int renderStamp, int delta
+  private static int emitBatchSideFaces(
+    ChunkRenderBatch batch, byte[] deltas, int delta, int lx, int lz, int w, int d,
+    float x0, float z0, float x1, float z1, float wyBase, float yTop, int sideCol, float[] out, int outLen
   ) {
-    VoxelBrick first = cBricks.get(0);
-    int biome = first.biomeRgb, light = first.packedLight;
-    for (int i = 0; 256 != i; i++) {
-      VoxelBrick b = cBricks.get(i);
-      if (b.empty || !b.canFastRender() || b.biomeRgb != biome || b.packedLight != light) return;
-    }
-    for (int i = 0; 256 != i; i++) cBricks.get(i).renderedStamp = renderStamp;
-    int topCol = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-    float x0 = first.bx - fCamX, z0 = first.bz - fCamZ;
-    float yTop = (first.by - fCamY) + (15 + delta) * VOXEL_STEP;
-    UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0 + 16.0f, yTop, z0 + 16.0f, x0, yTop, z0 + 16.0f, x0, yTop, z0, x0 + 16.0f, yTop, z0, topCol);
-  }
-
-  private void emitPureOceanChunkBatch(
-    VertexConsumer vc, Matrix4f mat, ArrayList<VoxelBrick> cBricks,
-    int epoch, WaterTideVolumetricDictionary dict,
-    float fCamX, float fCamY, float fCamZ, int renderStamp
-  ) {
-    VoxelBrick first = cBricks.get(0);
-    int biome = first.biomeRgb, light = first.packedLight;
-    for (int i = 0; 256 != i; i++) {
-      VoxelBrick b = cBricks.get(i);
-      if (b.empty || !b.canFastRender() || b.biomeRgb != biome || b.packedLight != light) return;
-    }
-    for (int i = 0; 256 != i; i++) cBricks.get(i).renderedStamp = renderStamp;
-
-    int colSink = dict.sampleVoxelColorFast(biome, light, 224, 0, 178);
-    int colBody = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-    int colRise = dict.sampleVoxelColorFast(biome, light, 286, 12, 188);
-    int sideCol = dict.sampleVoxelColorFast(biome, light, 218, 0, 168);
-
-    Arrays.fill(CHUNK_USED_SCRATCH, false);
-    float baseX = first.bx - fCamX, baseY = first.by - fCamY, baseZ = first.bz - fCamZ;
-
-    for (int lz = 0; 16 != lz; lz++) {
-      int rBase = lz << 4;
-      for (int lx = 0; 16 != lx; lx++) {
-        int idx = rBase + lx;
-        if (CHUNK_USED_SCRATCH[idx]) continue;
-        int delta = CHUNK_DELTA_SCRATCH[idx];
-        int w = 1;
-        while (16 > (lx + w) && !CHUNK_USED_SCRATCH[idx + w] && CHUNK_DELTA_SCRATCH[idx + w] == delta) w++;
-        int d = 1;
-        outer:
-        while (16 > (lz + d)) {
-          int nrBase = (lz + d) << 4;
-          for (int dx = 0; dx != w; dx++) {
-            if (CHUNK_USED_SCRATCH[nrBase + lx + dx] || CHUNK_DELTA_SCRATCH[nrBase + lx + dx] != delta) break outer;
-          }
-          d++;
-        }
-        for (int dz = 0; dz != d; dz++) {
-          int nrBase = (lz + dz) << 4;
-          for (int dx = 0; dx != w; dx++) CHUNK_USED_SCRATCH[nrBase + lx + dx] = true;
-        }
-
-        int topCol = (delta > 0) ? colRise : ((0 > delta) ? colSink : colBody);
-        float x0 = baseX + lx, z0 = baseZ + lz, x1 = x0 + w, z1 = z0 + d;
-        float yTop = baseY + (15 + delta) * VOXEL_STEP;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, topCol);
-
-        if (delta > -1) {
-          float yBot = baseY + (15 + Math.max(-1, delta - 1)) * VOXEL_STEP;
-          if (16 > (lx + w) && delta > CHUNK_DELTA_SCRATCH[rBase + lx + w]) {
-            UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z0, x1, yTop, z1, x1, yBot, z1, x1, yBot, z0, sideCol);
-          }
-          if (lx > 0 && delta > CHUNK_DELTA_SCRATCH[rBase + lx - 1]) {
-            UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, yTop, z1, x0, yTop, z0, x0, yBot, z0, x0, yBot, z1, sideCol);
-          }
-          if (16 > (lz + d) && delta > CHUNK_DELTA_SCRATCH[((lz + d) << 4) + lx]) {
-            UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yBot, z1, x1, yBot, z1, sideCol);
-          }
-          if (lz > 0 && delta > CHUNK_DELTA_SCRATCH[((lz - 1) << 4) + lx]) {
-            UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, yTop, z0, x1, yTop, z0, x1, yBot, z0, x0, yBot, z0, sideCol);
-          }
-        }
+    for (int dz = 0; dz != d; ) {
+      int cIdx = ((lz + dz) << 4) + lx + w;
+      VoxelBrick eb = (16 > (lx + w)) ? batch.surfaceBricks[cIdx] : null;
+      int ed = (16 > (lx + w) && batch.cellHasWater[cIdx]) ? ((eb != null && !eb.canFastRender()) ? 0 : deltas[cIdx]) : -1;
+      int eBot = (delta > ed) ? ed : 99;
+      int run = 1;
+      while (d > (dz + run)) {
+        int nIdx = ((lz + dz + run) << 4) + lx + w;
+        VoxelBrick neb = (16 > (lx + w)) ? batch.surfaceBricks[nIdx] : null;
+        int nd = (16 > (lx + w) && batch.cellHasWater[nIdx]) ? ((neb != null && !neb.canFastRender()) ? 0 : deltas[nIdx]) : -1;
+        if (((delta > nd) ? nd : 99) != eBot) break;
+        run++;
       }
+      if (eBot != 99) {
+        float yBot = wyBase + (15 + eBot) * VOXEL_STEP;
+        out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z0 + dz;
+        out[outLen++] = x1; out[outLen++] = yBot; out[outLen++] = z0 + dz + run;
+        out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(1);
+      }
+      dz += run;
     }
+
+    for (int dz = 0; dz != d; ) {
+      int cIdx = ((lz + dz) << 4) + lx - 1;
+      VoxelBrick wb = (lx > 0) ? batch.surfaceBricks[cIdx] : null;
+      int wd = (lx > 0 && batch.cellHasWater[cIdx]) ? ((wb != null && !wb.canFastRender()) ? 0 : deltas[cIdx]) : -1;
+      int wBot = (delta > wd) ? wd : 99;
+      int run = 1;
+      while (d > (dz + run)) {
+        int nIdx = ((lz + dz + run) << 4) + lx - 1;
+        VoxelBrick nwb = (lx > 0) ? batch.surfaceBricks[nIdx] : null;
+        int nd = (lx > 0 && batch.cellHasWater[nIdx]) ? ((nwb != null && !nwb.canFastRender()) ? 0 : deltas[nIdx]) : -1;
+        if (((delta > nd) ? nd : 99) != wBot) break;
+        run++;
+      }
+      if (wBot != 99) {
+        float yBot = wyBase + (15 + wBot) * VOXEL_STEP;
+        out[outLen++] = x0; out[outLen++] = yTop; out[outLen++] = z0 + dz;
+        out[outLen++] = x0; out[outLen++] = yBot; out[outLen++] = z0 + dz + run;
+        out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(2);
+      }
+      dz += run;
+    }
+
+    for (int dx = 0; dx != w; ) {
+      int cIdx = ((lz + d) << 4) + lx + dx;
+      VoxelBrick sb = (16 > (lz + d)) ? batch.surfaceBricks[cIdx] : null;
+      int sd = (16 > (lz + d) && batch.cellHasWater[cIdx]) ? ((sb != null && !sb.canFastRender()) ? 0 : deltas[cIdx]) : -1;
+      int sBot = (delta > sd) ? sd : 99;
+      int run = 1;
+      while (w > (dx + run)) {
+        int nIdx = ((lz + d) << 4) + lx + dx + run;
+        VoxelBrick nsb = (16 > (lz + d)) ? batch.surfaceBricks[nIdx] : null;
+        int nd = (16 > (lz + d) && batch.cellHasWater[nIdx]) ? ((nsb != null && !nsb.canFastRender()) ? 0 : deltas[nIdx]) : -1;
+        if (((delta > nd) ? nd : 99) != sBot) break;
+        run++;
+      }
+      if (sBot != 99) {
+        float yBot = wyBase + (15 + sBot) * VOXEL_STEP;
+        out[outLen++] = x0 + dx; out[outLen++] = yTop; out[outLen++] = z1;
+        out[outLen++] = x0 + dx + run; out[outLen++] = yBot; out[outLen++] = z1;
+        out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(3);
+      }
+      dx += run;
+    }
+
+    for (int dx = 0; dx != w; ) {
+      int cIdx = ((lz - 1) << 4) + lx + dx;
+      VoxelBrick nb = (lz > 0) ? batch.surfaceBricks[cIdx] : null;
+      int nd0 = (lz > 0 && batch.cellHasWater[cIdx]) ? ((nb != null && !nb.canFastRender()) ? 0 : deltas[cIdx]) : -1;
+      int nBot = (delta > nd0) ? nd0 : 99;
+      int run = 1;
+      while (w > (dx + run)) {
+        int nIdx = ((lz - 1) << 4) + lx + dx + run;
+        VoxelBrick nnb = (lz > 0) ? batch.surfaceBricks[nIdx] : null;
+        int nd = (lz > 0 && batch.cellHasWater[nIdx]) ? ((nnb != null && !nnb.canFastRender()) ? 0 : deltas[nIdx]) : -1;
+        if (((delta > nd) ? nd : 99) != nBot) break;
+        run++;
+      }
+      if (nBot != 99) {
+        float yBot = wyBase + (15 + nBot) * VOXEL_STEP;
+        out[outLen++] = x0 + dx; out[outLen++] = yTop; out[outLen++] = z0;
+        out[outLen++] = x0 + dx + run; out[outLen++] = yBot; out[outLen++] = z0;
+        out[outLen++] = Float.intBitsToFloat(sideCol); out[outLen++] = Float.intBitsToFloat(4);
+      }
+      dx += run;
+    }
+    return outLen;
   }
 
   private void stepProceduralTideRules(double camX, double camZ) {
@@ -1306,20 +1370,6 @@ public final class WaterTideVoxelSimulator {
     }
   }
 
-  private int sampleAveragedChunkBiome(ClientLevel level, int baseX, int wy, int baseZ) {
-    int r = 0, g = 0, b = 0;
-    int[] ox = { 2, 13, 2, 13 };
-    int[] oz = { 2, 2, 13, 13 };
-    for (int i = 0; 4 > i; i++) {
-      probe.set(baseX + ox[i], wy, baseZ + oz[i]);
-      int rgb = BiomeColors.getAverageWaterColor(level, probe) & 0x00FFFFFF;
-      r += (rgb >> 16) & 0xFF;
-      g += (rgb >> 8) & 0xFF;
-      b += rgb & 0xFF;
-    }
-    return ((r >> 2) << 16) | ((g >> 2) << 8) | (b >> 2);
-  }
-
   private void processWakesInteractions(ClientLevel level, double camX, double camZ) {
     float wakeDist = AmbianceClientSettings.getEntityWakeDistMeters();
     float wakeMult = AmbianceClientSettings.getPlayerWakeMultiplier();
@@ -1429,6 +1479,13 @@ public final class WaterTideVoxelSimulator {
         registerActivePhysicsBrick(b);
         wf.initialValues[(spz + 1) * 18 + (spx + 1)] = value;
         if (newlyWoken) {
+          long cKey = (((long) fbx) << 32) ^ (tbz & 0xFFFFFFFFL);
+          ChunkRenderBatch batch = chunkBatches.get(cKey);
+          if (batch != null) {
+            int cell = ((tbz & 15) << 4) | (fbx & 15);
+            VoxelBrick sb = batch.surfaceBricks[cell];
+            if (sb != null) sb.wakeUp(20);
+          }
           lastAsyncWaveTick = Long.MIN_VALUE;
         }
       }
@@ -1749,111 +1806,6 @@ public final class WaterTideVoxelSimulator {
     brick.empty = !anyActive;
   }
 
-  private int sampleBorderTideDelta(VoxelBrick currentBrick, VoxelBrick edgeBrick, int nx, int nz, float timeSeconds, boolean deepEnabled) {
-    if (edgeBrick != null) {
-      if (edgeBrick.isAirBrick || edgeBrick.isBeachSwash) return 0;
-      if (edgeBrick.empty) return currentBrick.getDeepTideDelta(tickParity, timeSeconds, deepEnabled);
-      return edgeBrick.canFastRender() ? edgeBrick.getDeepTideDelta(tickParity, timeSeconds, deepEnabled) : 0;
-    }
-    if (!deepEnabled) return 0;
-    float dx = (nx - currentBrick.bx) * currentBrick.shoreDirX;
-    float dz = (nz - currentBrick.bz) * currentBrick.shoreDirZ;
-    float estContour = Math.max(0.0f, currentBrick.baseTidePhase - (dx + dz) * 0.78f);
-    float h = WaterRuleRegistry.evaluateBlendedHeight(currentBrick, nx + 0.5f, nz + 0.5f, estContour, timeSeconds);
-    if (1 >= currentBrick.waterDepth) return (h > 0.72f) ? 1 : 0;
-    return Mth.clamp(Math.round(h), -1, 2);
-  }
-
-  private void emitMergedCalmPatch(
-    VertexConsumer vc, Matrix4f mat, VoxelBrick start,
-    int epoch, WaterTideVolumetricDictionary dict,
-    float fCamX, float fCamY, float fCamZ, int renderStamp
-  ) {
-    boolean deepEnabled = frameDeepEnabled;
-    int tideDelta = start.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled);
-    int maxMerge = 16;
-
-    int maxW = 1;
-    VoxelBrick rowCursor = start.east;
-    while (maxMerge > maxW && rowCursor != null) {
-      if (rowCursor.empty || rowCursor.renderedStamp == renderStamp || !rowCursor.canFastRender()) break;
-      if (rowCursor.activeRule != start.activeRule) break;
-      if (rowCursor.biomeRgb != start.biomeRgb || rowCursor.packedLight != start.packedLight) break;
-      if (rowCursor.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) != tideDelta) break;
-      maxW++;
-      rowCursor = rowCursor.east;
-    }
-
-    int maxD = 1;
-    VoxelBrick colHead = start.south;
-    outer:
-    while (maxMerge > maxD && colHead != null) {
-      VoxelBrick cell = colHead;
-      for (int dx = 0; dx != maxW; dx++) {
-        if (cell == null || cell.empty || cell.renderedStamp == renderStamp || !cell.canFastRender()) break outer;
-        if (cell.activeRule != start.activeRule) break outer;
-        if (cell.biomeRgb != start.biomeRgb || cell.packedLight != start.packedLight) break outer;
-        if (cell.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) != tideDelta) break outer;
-        cell = cell.east;
-      }
-      maxD++;
-      colHead = colHead.south;
-    }
-
-    int flowTint = (start.activeRule != null) ? start.activeRule.evaluateFlowTint(start, start.bx + 0.5f, start.bz + 0.5f, currentTideTime) : 0;
-
-    VoxelBrick stampRow = start;
-    for (int dz = 0; dz != maxD; dz++) {
-      VoxelBrick stampCell = stampRow;
-      for (int dx = 0; dx != maxW; dx++) {
-        stampCell.renderedStamp = renderStamp;
-        stampCell = stampCell.east;
-      }
-      stampRow = stampRow.south;
-    }
-
-    int topCol = (tideDelta > 0)
-      ? dict.sampleVoxelColorFast(start.biomeRgb, start.packedLight, 286, 12, 188)
-      : ((0 > tideDelta)
-        ? dict.sampleVoxelColorFast(start.biomeRgb, start.packedLight, 224, 0, 178)
-        : ((flowTint == 2)
-          ? dict.sampleVoxelColorFast(start.biomeRgb, start.packedLight, 272, 8, 188)
-          : dict.sampleVoxelColorFast(start.biomeRgb, start.packedLight, 256, 0, 184)));
-
-    float x0 = start.bx - fCamX;
-    float z0 = start.bz - fCamZ;
-    float x1 = x0 + maxW;
-    float z1 = z0 + maxD;
-    float yTop = (start.by - fCamY) + (15 + tideDelta) * VOXEL_STEP;
-
-    UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, topCol);
-
-    if (tideDelta > -1) {
-      int sideCol = dict.sampleVoxelColorFast(start.biomeRgb, start.packedLight, 218, 0, 168);
-      int eastDelta = (rowCursor != null && !rowCursor.empty) ? rowCursor.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) : 99;
-      if (tideDelta > eastDelta) {
-        float yBot = (start.by - fCamY) + (15 + eastDelta) * VOXEL_STEP;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z0, x1, yTop, z1, x1, yBot, z1, x1, yBot, z0, sideCol);
-      }
-      VoxelBrick westNb = start.west;
-      int westDelta = (westNb != null && !westNb.empty) ? westNb.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) : 99;
-      if (tideDelta > westDelta) {
-        float yBot = (start.by - fCamY) + (15 + westDelta) * VOXEL_STEP;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, yTop, z1, x0, yTop, z0, x0, yBot, z0, x0, yBot, z1, sideCol);
-      }
-      int southDelta = (colHead != null && !colHead.empty) ? colHead.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) : 99;
-      if (tideDelta > southDelta) {
-        float yBot = (start.by - fCamY) + (15 + southDelta) * VOXEL_STEP;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yBot, z1, x1, yBot, z1, sideCol);
-      }
-      VoxelBrick northNb = start.north;
-      int northDelta = (northNb != null && !northNb.empty) ? northNb.getDeepTideDelta(renderStamp, currentTideTime, deepEnabled) : 99;
-      if (tideDelta > northDelta) {
-        float yBot = (start.by - fCamY) + (15 + northDelta) * VOXEL_STEP;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, yTop, z0, x1, yTop, z0, x1, yBot, z0, x0, yBot, z0, sideCol);
-      }
-    }
-  }
 
   private void emitRowSideRuns(VertexConsumer vc, Matrix4f mat, int mask, float baseX, float vy0, float vy1, float fz, boolean isNorth, int col) {
     while (mask != 0) {
@@ -1931,9 +1883,10 @@ public final class WaterTideVoxelSimulator {
       }
     }
 
-    int sideStartY = (isAir || isSwash) ? 0 : 14;
+    int sideStartY = (isAir || isSwash) ? 0 : 13;
     int[] westByZ = new int[16], eastByZ = new int[16];
-    boolean deepEnabled = AmbianceClientSettings.isDeepTideEnabled();
+    boolean deepEnabled = frameDeepEnabled;
+    float syncTime = frameWaveStep * 0.05f;
 
     for (int y = sideStartY; y != maxY; y++) {
       float vy0 = baseY + y * VOXEL_STEP, vy1 = vy0 + VOXEL_STEP;
@@ -1943,26 +1896,26 @@ public final class WaterTideVoxelSimulator {
       int northBorderOcc = 0;
       if (brick.north != null && !brick.north.isAirBrick) {
         if (brick.north.isBeachSwash) northBorderOcc = brick.north.bits[rowOffset + 15] & 0xFFFF;
-        else if (brick.north.canFastRender()) northBorderOcc = ((14 + brick.north.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y) ? 0xFFFF : 0;
+        else if (brick.north.canFastRender()) northBorderOcc = ((14 + getBatchCommittedDelta(brick.north, syncTime, deepEnabled)) >= y) ? 0xFFFF : 0;
         else northBorderOcc = (brick.north.bits[rowOffset + 15] | brick.north.solid[rowOffset + 15]) & 0xFFFF;
       }
 
       int southBorderOcc = 0;
       if (brick.south != null && !brick.south.isAirBrick) {
         if (brick.south.isBeachSwash) southBorderOcc = brick.south.bits[rowOffset] & 0xFFFF;
-        else if (brick.south.canFastRender()) southBorderOcc = ((14 + brick.south.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y) ? 0xFFFF : 0;
+        else if (brick.south.canFastRender()) southBorderOcc = ((14 + getBatchCommittedDelta(brick.south, syncTime, deepEnabled)) >= y) ? 0xFFFF : 0;
         else southBorderOcc = (brick.south.bits[rowOffset] | brick.south.solid[rowOffset]) & 0xFFFF;
       }
 
       boolean westFastClosed = false, westHasBits = false;
       if (brick.west != null && !brick.west.isAirBrick) {
-        if (!brick.west.isBeachSwash && brick.west.canFastRender()) westFastClosed = (14 + brick.west.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y;
+        if (!brick.west.isBeachSwash && brick.west.canFastRender()) westFastClosed = (14 + getBatchCommittedDelta(brick.west, syncTime, deepEnabled)) >= y;
         else westHasBits = true;
       }
 
       boolean eastFastClosed = false, eastHasBits = false;
       if (brick.east != null && !brick.east.isAirBrick) {
-        if (!brick.east.isBeachSwash && brick.east.canFastRender()) eastFastClosed = (14 + brick.east.getDeepTideDelta(tickParity, currentTideTime, deepEnabled)) >= y;
+        if (!brick.east.isBeachSwash && brick.east.canFastRender()) eastFastClosed = (14 + getBatchCommittedDelta(brick.east, syncTime, deepEnabled)) >= y;
         else eastHasBits = true;
       }
 
@@ -2202,12 +2155,15 @@ public final class WaterTideVoxelSimulator {
     }
   }
 
+
   public void markTopologyDirty() {
     this.neighborsDirty = true;
+    dirtyTopologyBricks.clear();
     for (int i = 0, n = brickList.size(); i != n; i++) {
       VoxelBrick b = brickList.get(i);
       b.tideDeltaStamp = 0;
       b.activeRule = null;
+      dirtyTopologyBricks.add(b);
     }
     for (var batch : chunkBatches.values()) {
       batch.metadataDirty = true;
@@ -2241,17 +2197,26 @@ public final class WaterTideVoxelSimulator {
     final byte[] workDeltas = new byte[256];
     final byte[] workTints = new byte[256];
     final boolean[] workUsed = new boolean[256];
+    volatile byte[] frontDeltas = new byte[256];
+    byte[] backDeltas = new byte[256];
     int activeWaterCount = 0;
     int baseY = 0;
     boolean hasAnyNonOcean = false;
     volatile boolean metadataDirty = true;
     volatile float[] frontQuads = new float[0];
     volatile int frontQuadLen = 0;
+    volatile long holeMask0 = 0L, holeMask1 = 0L, holeMask2 = 0L, holeMask3 = 0L;
     float[] backQuads = new float[1024];
 
     ChunkRenderBatch(int cx, int cz) {
       this.cx = cx;
       this.cz = cz;
+    }
+
+    boolean isCellInFrontHole(int cell) {
+      int word = cell >>> 6;
+      long m = (word == 0) ? holeMask0 : ((word == 1) ? holeMask1 : ((word == 2) ? holeMask2 : holeMask3));
+      return ((m >>> (cell & 63)) & 1L) != 0L;
     }
   }
 
