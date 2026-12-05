@@ -5,7 +5,7 @@ import net.minecraft.util.Mth;
 
 public final class SwampEddyFlowRule implements WaterWaveRule {
   @Override
-  public int priority() { return 60; }
+  public int priority() { return 55; }
 
   @Override
   public boolean matches(VoxelBrick brick) {

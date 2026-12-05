@@ -7,7 +7,7 @@ public final class RiverWaveRule implements WaterWaveRule {
 
   @Override
   public int priority() {
-    return 70;
+    return 60;
   }
 
   @Override

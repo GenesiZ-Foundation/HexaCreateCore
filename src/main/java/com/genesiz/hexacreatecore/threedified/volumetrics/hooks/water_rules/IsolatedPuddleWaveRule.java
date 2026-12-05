@@ -15,9 +15,10 @@ public final class IsolatedPuddleWaveRule implements WaterWaveRule {
   public boolean matches(VoxelBrick brick) {
     return !brick.isOceanBiome
       && !brick.isRiverBiome
-      && !brick.isSwampBiome
       && !brick.isCaveWater
-      && !brick.isNarrowChannel
+      && !brick.isSwampBiome
+      && !OceanWaveMarkerField.isOceanReachableChunk(brick.bx >> 4, brick.bz >> 4)
+      && brick.basinSize > 0
       && 48 > brick.basinSize;
   }
 

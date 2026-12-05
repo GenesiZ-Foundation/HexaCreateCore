@@ -104,18 +104,36 @@ public final class WaterRuleRegistry {
     VoxelBrick brick, float wx, float wz, float contourPhase, float timeSeconds
   ) {
     WaterWaveRule selfRule = (brick.activeRule != null) ? brick.activeRule : resolve(brick);
-    float totalWeight = 2.0f;
-    float weightedSum = selfRule.evaluateHeight(brick, wx, wz, contourPhase, timeSeconds) * 2.0f;
+    float selfH = selfRule.evaluateHeight(brick, wx, wz, contourPhase, timeSeconds);
 
-    VoxelBrick[] neighbors = { brick.north, brick.south, brick.west, brick.east };
-    for (int i = 0; 4 > i; i++) {
-      VoxelBrick nb = neighbors[i];
-      if (nb == null || nb.isAirBrick || nb.isBeachSwash || nb.empty) continue;
-      WaterWaveRule nbRule = (nb.activeRule != null) ? nb.activeRule : resolve(nb);
-      if (nbRule != selfRule) {
-        weightedSum += nbRule.evaluateHeight(nb, wx, wz, nb.baseTidePhase, timeSeconds);
-        totalWeight += 1.0f;
-      }
+    VoxelBrick n = brick.north;
+    VoxelBrick s = brick.south;
+    VoxelBrick w = brick.west;
+    VoxelBrick e = brick.east;
+    if ((n == null || n.activeRule == selfRule || n.isAirBrick || n.isBeachSwash || n.empty)
+      && (s == null || s.activeRule == selfRule || s.isAirBrick || s.isBeachSwash || s.empty)
+      && (w == null || w.activeRule == selfRule || w.isAirBrick || w.isBeachSwash || w.empty)
+      && (e == null || e.activeRule == selfRule || e.isAirBrick || e.isBeachSwash || e.empty)) {
+      return selfH;
+    }
+
+    float totalWeight = 2.0f;
+    float weightedSum = selfH * 2.0f;
+    if (n != null && !n.isAirBrick && !n.isBeachSwash && !n.empty && n.activeRule != null && n.activeRule != selfRule) {
+      weightedSum += n.activeRule.evaluateHeight(n, wx, wz, n.baseTidePhase, timeSeconds);
+      totalWeight += 1.0f;
+    }
+    if (s != null && !s.isAirBrick && !s.isBeachSwash && !s.empty && s.activeRule != null && s.activeRule != selfRule) {
+      weightedSum += s.activeRule.evaluateHeight(s, wx, wz, s.baseTidePhase, timeSeconds);
+      totalWeight += 1.0f;
+    }
+    if (w != null && !w.isAirBrick && !w.isBeachSwash && !w.empty && w.activeRule != null && w.activeRule != selfRule) {
+      weightedSum += w.activeRule.evaluateHeight(w, wx, wz, w.baseTidePhase, timeSeconds);
+      totalWeight += 1.0f;
+    }
+    if (e != null && !e.isAirBrick && !e.isBeachSwash && !e.empty && e.activeRule != null && e.activeRule != selfRule) {
+      weightedSum += e.activeRule.evaluateHeight(e, wx, wz, e.baseTidePhase, timeSeconds);
+      totalWeight += 1.0f;
     }
     return weightedSum / totalWeight;
   }

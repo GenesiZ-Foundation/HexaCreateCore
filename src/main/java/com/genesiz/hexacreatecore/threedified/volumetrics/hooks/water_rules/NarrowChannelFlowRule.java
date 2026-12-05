@@ -7,7 +7,7 @@ public final class NarrowChannelFlowRule implements WaterWaveRule {
 
   @Override
   public int priority() {
-    return 75;
+    return 70;
   }
 
   @Override
