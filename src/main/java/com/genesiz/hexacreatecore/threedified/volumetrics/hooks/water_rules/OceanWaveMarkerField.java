@@ -677,16 +677,96 @@ public final class OceanWaveMarkerField {
 
     float travelDist = baseDist + along;
     float organicWarp = Mth.sin(perp * 0.045f + travelDist * 0.02f) * 1.35f
-                      + Mth.cos(perp * 0.028f - travelDist * 0.015f) * 0.90f;
+    + Mth.cos(perp * 0.028f - travelDist * 0.015f) * 0.90f;
     float phase = (travelDist + organicWarp) * 0.25f - t * 1.15f;
     return Mth.sin(phase) * 1.60f + 0.28f;
   }
 
+  private static final float RAD_TO_LUT = 512.0f / ((float) (Math.PI * 2.0));
+
   private static float evalWaveFromTravelDist(float travelDist, float wx, float wz, float t) {
-    float organicWarp = Mth.sin(wx * 0.032f + wz * 0.028f + travelDist * 0.018f) * 1.35f
-                      + Mth.cos(wx * 0.024f - wz * 0.035f - travelDist * 0.014f) * 0.90f;
-    float phase = (travelDist + organicWarp) * 0.25f - t * 1.15f;
-    return Mth.sin(phase) * 1.60f + 0.28f;
+    float a1 = (wx * 0.032f + wz * 0.028f + travelDist * 0.018f) * RAD_TO_LUT;
+    float a2 = (wx * 0.024f - wz * 0.035f - travelDist * 0.014f) * RAD_TO_LUT;
+    float organicWarp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
+    float phase = ((travelDist + organicWarp) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+    return SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f;
+  }
+
+  public static boolean evaluateChunkDeltas16x16(int cx, int cz, float t, float waveAmp, byte[] outDeltas) {
+    int slot = getOrBuildWaveGridSlot(cx, cz);
+    long mask = GRID_MASKS[slot];
+    if ((mask & MASK_VALID) == 0L || (mask & MASK_OCEAN_REACHABLE) == 0L) return false;
+    if ((mask & (MASK_IN_BUFFER | MASK_IS_CORE | MASK_HAS_LAND)) != 0L) return false;
+
+    float d00 = GRID_D00[slot];
+    if (0.0f > d00) return false;
+    if (LANDMASS_BUFFER_BLOCKS > GRID_LAND_D00[slot]
+    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D10[slot]
+    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D01[slot]
+    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D11[slot]) {
+      return false;
+    }
+
+    float d10 = GRID_D10[slot], d01 = GRID_D01[slot], d11 = GRID_D11[slot];
+    float b00 = GRID_B00[slot], b10 = GRID_B10[slot], b01 = GRID_B01[slot], b11 = GRID_B11[slot];
+    float s00 = GRID_S00[slot], s10 = GRID_S10[slot], s01 = GRID_S01[slot], s11 = GRID_S11[slot];
+    boolean hasBlend = (b00 > 0.01f || b10 > 0.01f || b01 > 0.01f || b11 > 0.01f);
+
+    int baseX = cx << 4;
+    int baseZ = cz << 4;
+    float tShift = t * 1.15f;
+
+    for (int lz = 0; 16 != lz; lz++) {
+      float tz = (lz - 7.5f) * 0.0625f;
+      int rowSlot = slot;
+      float tzLocal = tz;
+      if (0.0f > tz) {
+        rowSlot = getOrBuildWaveGridSlot(cx, cz - 1);
+        tzLocal = tz + 1.0f;
+      }
+      float wz = baseZ + lz + 0.5f;
+      int rowBase = lz << 4;
+
+      for (int lx = 0; 16 != lx; lx++) {
+        float tx = (lx - 7.5f) * 0.0625f;
+        int cSlot = rowSlot;
+        float txLocal = tx;
+        if (0.0f > tx) {
+          cSlot = getOrBuildWaveGridSlot(cx - 1, (0.0f > tz) ? (cz - 1) : cz);
+          txLocal = tx + 1.0f;
+        }
+        float cd00 = GRID_D00[cSlot];
+        if (0.0f > cd00) return false;
+
+        float dTop = cd00 + (GRID_D10[cSlot] - cd00) * txLocal;
+        float dBot = GRID_D01[cSlot] + (GRID_D11[cSlot] - GRID_D01[cSlot]) * txLocal;
+        float travel = dTop + (dBot - dTop) * tzLocal;
+
+        if (hasBlend) {
+          float cb00 = GRID_B00[cSlot];
+          float bTop = cb00 + (GRID_B10[cSlot] - cb00) * txLocal;
+          float bBot = GRID_B01[cSlot] + (GRID_B11[cSlot] - GRID_B01[cSlot]) * txLocal;
+          float blend2 = bTop + (bBot - bTop) * tzLocal;
+          if (blend2 > 0.01f) {
+            float cs00 = GRID_S00[cSlot];
+            float sTop = cs00 + (GRID_S10[cSlot] - cs00) * txLocal;
+            float sBot = GRID_S01[cSlot] + (GRID_S11[cSlot] - GRID_S01[cSlot]) * txLocal;
+            float travel2 = sTop + (sBot - sTop) * tzLocal;
+            float h = Mth.clamp(0.5f + 0.5f * (travel2 - travel) * 0.035714287f, 0.0f, 1.0f);
+            travel = Mth.lerp(h, travel2, travel) - 28.0f * h * (1.0f - h);
+          }
+        }
+
+        float wx = baseX + lx + 0.5f;
+        float a1 = (wx * 0.032f + wz * 0.028f + travel * 0.018f) * RAD_TO_LUT;
+        float a2 = (wx * 0.024f - wz * 0.035f - travel * 0.014f) * RAD_TO_LUT;
+        float warp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
+        float phase = ((travel + warp) * 0.25f - tShift) * RAD_TO_LUT;
+        float h = (SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f) * waveAmp;
+        outDeltas[rowBase + lx] = (byte) ((h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0)));
+      }
+    }
+    return true;
   }
 
   public static float evaluateOpenOceanMarkerField(int cx, int cz, float wx, float wz, float t) {
@@ -724,6 +804,30 @@ public final class OceanWaveMarkerField {
 
     return evalWaveFromTravelDist(travel1, wx, wz, t);
   }
+
+  public static float evaluateOceanOrCoastHeightFast(
+    int cx, int cz, float wx, float wz, float contourPhase, int waterDepth, float t, float waveAmp
+  ) {
+    float ringWave = evaluateOpenOceanMarkerField(cx, cz, wx, wz, t);
+    float landDist = (0.0f > contourPhase)
+    ? (contourPhase / 0.78f)
+    : sampleFastChunkLandDist(cx, cz, wx, wz);
+
+    if (landDist >= LANDMASS_BUFFER_BLOCKS) {
+      return ringWave * waveAmp;
+    }
+
+    float u = Mth.clamp(landDist / LANDMASS_BUFFER_BLOCKS, 0.0f, 1.0f);
+    float orangeBlend = u * u * (3.0f - 2.0f * u);
+
+    float shorePhase = ((20.0f - landDist) * 0.42f - t * 1.15f) * RAD_TO_LUT;
+    float depthNorm = Mth.clamp((waterDepth - 1.0f) * 0.25f, 0.0f, 1.0f);
+    float shoreAmp = 0.72f + (1.35f - 0.72f) * depthNorm;
+    float shoreWave = SIN_LUT[((int) shorePhase) & 511] * shoreAmp + 0.25f;
+
+    return (shoreWave + (ringWave - shoreWave) * orangeBlend) * waveAmp;
+  }
+
 
 
   public static long packChunkMask(
