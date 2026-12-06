@@ -1,18 +1,24 @@
-// PART 1 of 4: Package, Imports, Nested Classes & Fields
 package com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules;
 
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2FloatOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BiomeTags;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.neoforged.fml.loading.FMLPaths;
 
@@ -22,6 +28,8 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.PriorityQueue;
 
@@ -49,18 +57,16 @@ public final class OceanWaveMarkerField {
   private static final float[] GRID_LAND_D01 = new float[WAVE_GRID_SIZE];
   private static final float[] GRID_LAND_D11 = new float[WAVE_GRID_SIZE];
 
-  
-  private static final Long2FloatOpenHashMap CHUNK_TRAVEL_DIST = new Long2FloatOpenHashMap(4096);
-  private static final Long2FloatOpenHashMap CHUNK_TRAVEL_DIST_2 = new Long2FloatOpenHashMap(4096);
-  private static final Long2FloatOpenHashMap CHUNK_SOURCE_BLEND = new Long2FloatOpenHashMap(4096);
-
   private static volatile int waveGridEpoch = 1;
   private static final int[] GRID_SLOT_EPOCH = new int[WAVE_GRID_SIZE];
 
+  private static final int LAND_CACHE_SIZE = 16384;
+  private static final int LAND_CACHE_MASK = 16383;
+  private static final long[] LAND_CACHE_KEYS = new long[LAND_CACHE_SIZE];
+  private static final float[] LAND_CACHE_VALS = new float[LAND_CACHE_SIZE];
+  private static final int[] LAND_CACHE_EPOCH = new int[LAND_CACHE_SIZE];
+  private static volatile int landCacheEpoch = 1;
   private static final int LAND_CACHE_DIM = 256;
-  private static final int LAND_CACHE_MASK = 255;
-  private static final long[] LAND_CACHE_KEYS = new long[LAND_CACHE_DIM * LAND_CACHE_DIM];
-  private static final float[] LAND_CACHE_VALS = new float[LAND_CACHE_DIM * LAND_CACHE_DIM];
 
   private static final byte[] SPIRAL_4M_DX;
   private static final byte[] SPIRAL_4M_DZ;
@@ -70,7 +76,6 @@ public final class OceanWaveMarkerField {
   public static final float[] SIN_LUT = new float[512];
   public static final float RAD_TO_LUT = 512.0f / ((float) (Math.PI * 2.0));
 
-
   public static final int MARKER_SPACING = 300;
   public static final float LANDMASS_BUFFER_BLOCKS = 20.0f;
   private static final float INV_LANDMASS_BUFFER = 1.0f / LANDMASS_BUFFER_BLOCKS;
@@ -79,7 +84,8 @@ public final class OceanWaveMarkerField {
     private static final int STATE_DYNAMIC      = 1 << 31;
     private static final int STATE_VALID_OCEAN  = 1 << 30;
     private static final int STATE_HAS_RESOLVED = 1 << 29;
-    private static final int STATE_ID_MASK      = 0x1FFFFFFF;
+    private static final int STATE_REGISTERED   = 1 << 28;
+    private static final int STATE_ID_MASK      = 0x0FFFFFFF;
 
     public final int id;
     public final int x;
@@ -95,21 +101,35 @@ public final class OceanWaveMarkerField {
 
     public boolean isDynamic()          { return (state & STATE_DYNAMIC) != 0; }
     public boolean isValidOceanMarker() { return (state & STATE_VALID_OCEAN) != 0; }
-    public void setValidOceanMarker(boolean v) {
-      state = v ? (state | STATE_VALID_OCEAN) : (state & ~STATE_VALID_OCEAN);
+    public boolean isRegistered()       { return (state & STATE_REGISTERED) != 0; }
+
+    public void setRegistered(boolean registered) {
+      state = registered ? (state | STATE_REGISTERED) : (state & ~STATE_REGISTERED);
     }
+
+    public void setValidOceanMarker(boolean valid) {
+      state = valid ? (state | STATE_VALID_OCEAN) : (state & ~STATE_VALID_OCEAN);
+    }
+
     public int getResolvedSourceMarkerId() {
       if ((state & STATE_HAS_RESOLVED) == 0) return -1;
-      int raw = state & STATE_ID_MASK;
-      return ((raw & (1 << 28)) != 0) ? (raw | ~STATE_ID_MASK) : raw;
+      int rawId = state & STATE_ID_MASK;
+      return ((rawId & (1 << 27)) != 0) ? (rawId | ~STATE_ID_MASK) : rawId;
     }
-    public void setResolvedSourceMarkerId(int sid) {
-      if (sid == -1) state &= ~(STATE_HAS_RESOLVED | STATE_ID_MASK);
-      else state = (state & ~STATE_ID_MASK) | STATE_HAS_RESOLVED | (sid & STATE_ID_MASK);
+
+    public void setResolvedSourceMarkerId(int sourceId) {
+      if (sourceId == -1) state &= ~(STATE_HAS_RESOLVED | STATE_ID_MASK);
+      else state = (state & ~STATE_ID_MASK) | STATE_HAS_RESOLVED | (sourceId & STATE_ID_MASK);
     }
   }
 
   private static final Int2ObjectOpenHashMap<OceanMarker> MARKERS = new Int2ObjectOpenHashMap<>(128);
+  private static final Long2ObjectOpenHashMap<OceanMarker> MARKERS_BY_GRID = new Long2ObjectOpenHashMap<>(128);
+  private static final ArrayDeque<OceanMarker> MARKER_REG_QUEUE = new ArrayDeque<>(64);
+  private static volatile boolean markerRegInFlight = false;
+  private static final int[] NEIGHBOR_8_GX = { -1, 0, 1, -1, 1, -1, 0, 1 };
+  private static final int[] NEIGHBOR_8_GZ = { -1, -1, -1, 0, 0, 1, 1, 1 };
+
   private static final LongOpenHashSet EVALUATED_GRID_CELLS = new LongOpenHashSet(256);
   private static final LongOpenHashSet LANDMASS_CORE_CHUNKS = new LongOpenHashSet(1024);
   private static final LongOpenHashSet LANDMASS_CELLS_4M = new LongOpenHashSet(4096);
@@ -121,29 +141,28 @@ public final class OceanWaveMarkerField {
   static {
     java.util.Arrays.fill(GRID_CHUNK_KEYS, Long.MIN_VALUE);
     java.util.Arrays.fill(LAND_CACHE_KEYS, Long.MIN_VALUE);
-    SMOOTH_LAND_DIST_4M.defaultReturnValue(-1.0f);
     CHUNK_FLOW_PACKED.defaultReturnValue(0L);
 
-    for (int i = 0; 512 != i; i++) {
-      double rad = (i * (Math.PI * 2.0)) / 512.0;
-      COS_LUT[i] = (float) Math.cos(rad);
-      SIN_LUT[i] = (float) Math.sin(rad);
+    for (int idx = 0; 512 != idx; idx++) {
+      double rad = (idx * (Math.PI * 2.0)) / 512.0;
+      COS_LUT[idx] = (float) Math.cos(rad);
+      SIN_LUT[idx] = (float) Math.sin(rad);
     }
 
     int count = 0;
     for (int dz = -7; 7 >= dz; dz++) {
       for (int dx = -7; 7 >= dx; dx++) {
-        int d2 = dx * dx + dz * dz;
-        if (d2 > 0 && 64 > d2) count++;
+        int distSq = dx * dx + dz * dz;
+        if (distSq > 0 && 64 > distSq) count++;
       }
     }
     int[] packed = new int[count];
-    int idx = 0;
+    int writeIdx = 0;
     for (int dz = -7; 7 >= dz; dz++) {
       for (int dx = -7; 7 >= dx; dx++) {
-        int d2 = dx * dx + dz * dz;
-        if (d2 > 0 && 64 > d2) {
-          packed[idx++] = (d2 << 16) | ((dz & 0xFF) << 8) | (dx & 0xFF);
+        int distSq = dx * dx + dz * dz;
+        if (distSq > 0 && 64 > distSq) {
+          packed[writeIdx++] = (distSq << 16) | ((dz & 0xFF) << 8) | (dx & 0xFF);
         }
       }
     }
@@ -151,13 +170,12 @@ public final class OceanWaveMarkerField {
     SPIRAL_4M_DX = new byte[count];
     SPIRAL_4M_DZ = new byte[count];
     SPIRAL_4M_DIST = new float[count];
-    for (int i = 0; count != i; i++) {
-      SPIRAL_4M_DX[i] = (byte) (packed[i] & 0xFF);
-      SPIRAL_4M_DZ[i] = (byte) ((packed[i] >>> 8) & 0xFF);
-      SPIRAL_4M_DIST[i] = Mth.sqrt(packed[i] >>> 16) * 4.0f;
+    for (int idx = 0; count != idx; idx++) {
+      SPIRAL_4M_DX[idx] = (byte) (packed[idx] & 0xFF);
+      SPIRAL_4M_DZ[idx] = (byte) ((packed[idx] >>> 8) & 0xFF);
+      SPIRAL_4M_DIST[idx] = Mth.sqrt(packed[idx] >>> 16) * 4.0f;
     }
   }
-
 
   public static void invalidateFastWaveGrid() {
     waveGridEpoch++;
@@ -178,44 +196,44 @@ public final class OceanWaveMarkerField {
   private static int originZ = 0;
   private static long lastFlowGraphSolveMs = 0L;
 
-
   private static volatile boolean flowGraphDirty = false;
   private static volatile boolean flowSolveInFlight = false;
   private static final java.util.concurrent.ExecutorService FLOW_SOLVER_EXEC =
-  java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
-    Thread t = new Thread(r, "HexaCreate-WaveFlowSolver");
-    t.setDaemon(true);
-    return t;
-  });
+    java.util.concurrent.Executors.newSingleThreadExecutor(runnable -> {
+      Thread thread = new Thread(runnable, "HexaCreate-WaveFlowSolver");
+      thread.setDaemon(true);
+      return thread;
+    });
   private static volatile boolean saveInFlight = false;
-
-
 
   public static int getOriginX() { return originX; }
   public static int getOriginZ() { return originZ; }
 
   private OceanWaveMarkerField() {}
 
-  public static long packChunk(int cx, int cz) {
-    return (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
+  public static long packChunk(int chunkX, int chunkZ) {
+    return (((long) chunkX) << 32) ^ (chunkZ & 0xFFFFFFFFL);
   }
 
   private static final long FLOW_VALID_BIT = 1L << 63;
 
-  private static long packFlowData(float d1, float d2, float blend) {
-    int q1 = Mth.clamp(Math.round(d1 * 4.0f), 0, 65534);
-    int q2 = (0.0f > d2 || d2 >= 16383.0f) ? 65535 : Mth.clamp(Math.round(d2 * 4.0f), 0, 65534);
-    int qb = Mth.clamp(Math.round(blend * 255.0f), 0, 255);
-    return FLOW_VALID_BIT | (q1 & 0xFFFFL) | ((q2 & 0xFFFFL) << 16) | ((qb & 0xFFL) << 32);
+  private static long packFlowData(float dist1, float dist2, float blend) {
+    int quant1 = Mth.clamp(Math.round(dist1 * 4.0f), 0, 65534);
+    int quant2 = (0.0f > dist2 || dist2 >= 16383.0f) ? 65535 : Mth.clamp(Math.round(dist2 * 4.0f), 0, 65534);
+    int quantBlend = Mth.clamp(Math.round(blend * 255.0f), 0, 255);
+    return FLOW_VALID_BIT | (quant1 & 0xFFFFL) | ((quant2 & 0xFFFFL) << 16) | ((quantBlend & 0xFFL) << 32);
   }
 
-  private static float unpackFlowD1(long p)    { return (p & FLOW_VALID_BIT) != 0L ? ((p & 0xFFFFL) * 0.25f) : -1.0f; }
-  private static float unpackFlowD2(long p)    { int q = (int) ((p >>> 16) & 0xFFFFL); return ((p & FLOW_VALID_BIT) != 0L && q != 65535) ? (q * 0.25f) : -1.0f; }
-  private static float unpackFlowBlend(long p) { return (p & FLOW_VALID_BIT) != 0L ? (((p >>> 32) & 0xFFL) * (1.0f / 255.0f)) : 0.0f; }
+  private static float unpackFlowD1(long packed)    { return (packed & FLOW_VALID_BIT) != 0L ? ((packed & 0xFFFFL) * 0.25f) : -1.0f; }
+  private static float unpackFlowD2(long packed)    { int quant = (int) ((packed >>> 16) & 0xFFFFL); return ((packed & FLOW_VALID_BIT) != 0L && quant != 65535) ? (quant * 0.25f) : -1.0f; }
+  private static float unpackFlowBlend(long packed) { return (packed & FLOW_VALID_BIT) != 0L ? (((packed >>> 32) & 0xFFL) * (1.0f / 255.0f)) : 0.0f; }
 
   public static void onWorldChanged(ClientLevel level) {
     if (dirty && activeCacheFile != null) saveToDisk();
     MARKERS.clear();
+    MARKERS_BY_GRID.clear();
+    MARKER_REG_QUEUE.clear();
+    markerRegInFlight = false;
     EVALUATED_GRID_CELLS.clear();
     LOCKED_CHUNK_MASKS.clear();
     SCANNED_CHUNKS.clear();
@@ -242,18 +260,21 @@ public final class OceanWaveMarkerField {
       .resolve(Long.toHexString(activeWorldSeed) + "_" + dimFolder + ".bin");
     loadFromDisk();
 
-    BlockPos spawn = level.getSharedSpawnPos();
     if (!hasOrigin || MARKERS.isEmpty()) {
       initializeOriginAndInitialGrid(level);
     } else {
+      BlockPos spawn = level.getSharedSpawnPos();
       populateGridInRadius(level, spawn.getX(), spawn.getZ(), 1200);
-      validateMarkersInRadius(level, spawn.getX(), spawn.getZ(), 1200);
+      queueMarkerAnd8Neighbors(level, spawn.getX(), spawn.getZ());
       scheduleAsyncFlowGraphSolve(level, spawn.getX() >> 4, spawn.getZ() >> 4);
     }
   }
 
   public static int regenerateMarkers(ClientLevel level) {
     MARKERS.clear();
+    MARKERS_BY_GRID.clear();
+    MARKER_REG_QUEUE.clear();
+    markerRegInFlight = false;
     EVALUATED_GRID_CELLS.clear();
     LOCKED_CHUNK_MASKS.clear();
     SCANNED_CHUNKS.clear();
@@ -284,15 +305,15 @@ public final class OceanWaveMarkerField {
       int centerZ = (centerCz << 4) + 8;
 
       populateGridInRadius(level, centerX, centerZ, 1200);
-      validateMarkersInRadius(level, centerX, centerZ, 1200);
+      queueMarkerAnd8Neighbors(level, centerX, centerZ);
 
       int scanRadius = Math.min(12, Math.max(6, mc.options.getEffectiveRenderDistance()));
       for (int dz = -scanRadius; scanRadius >= dz; dz++) {
         for (int dx = -scanRadius; scanRadius >= dx; dx++) {
-          int cx = centerCx + dx;
-          int cz = centerCz + dz;
-          if (level.hasChunk(cx, cz)) {
-            scanAndLockChunkInternal(level, level.getChunk(cx, cz), false);
+          int chunkX = centerCx + dx;
+          int chunkZ = centerCz + dz;
+          if (level.hasChunk(chunkX, chunkZ)) {
+            scanAndLockChunkInternal(level, level.getChunk(chunkX, chunkZ), false);
           }
         }
       }
@@ -302,12 +323,10 @@ public final class OceanWaveMarkerField {
     }
     return MARKERS.size();
   }
-
-
   private static void initializeOriginAndInitialGrid(ClientLevel level) {
-    long h = Mth.getSeed(0, 1337, 0) ^ activeWorldSeed;
-    double angle = (((h >>> 8) & 0xFFFF) / 65535.0) * (Math.PI * 2.0);
-    double radius = Math.sqrt(((h >>> 24) & 0xFFFF) / 65535.0) * 200.0;
+    long seed = Mth.getSeed(0, 1337, 0) ^ activeWorldSeed;
+    double angle = (((seed >>> 8) & 0xFFFF) / 65535.0) * (Math.PI * 2.0);
+    double radius = Math.sqrt(((seed >>> 24) & 0xFFFF) / 65535.0) * 200.0;
     originX = Mth.floor(Math.cos(angle) * radius);
     originZ = Mth.floor(Math.sin(angle) * radius);
     hasOrigin = true;
@@ -325,33 +344,25 @@ public final class OceanWaveMarkerField {
     int maxGx = Math.floorDiv((centerX + radiusBlocks) - originX, MARKER_SPACING);
     int minGz = Math.floorDiv((centerZ - radiusBlocks) - originZ, MARKER_SPACING);
     int maxGz = Math.floorDiv((centerZ + radiusBlocks) - originZ, MARKER_SPACING);
-    boolean addedAny = false;
 
     for (int gz = minGz; maxGz >= gz; gz++) {
       for (int gx = minGx; maxGx >= gx; gx++) {
-        long cellKey = packChunk(gx, gz);
-        if (EVALUATED_GRID_CELLS.contains(cellKey)) continue;
-        EVALUATED_GRID_CELLS.add(cellKey);
+        long gridKey = packChunk(gx, gz);
+        if (EVALUATED_GRID_CELLS.contains(gridKey)) continue;
+        EVALUATED_GRID_CELLS.add(gridKey);
 
-        int mx = originX + gx * MARKER_SPACING;
-        int mz = originZ + gz * MARKER_SPACING;
-        long mh = Mth.getSeed(gx, 0, gz) ^ activeWorldSeed;
-        int markerId = (int) (mh ^ (mh >>> 32));
+        int markerX = originX + gx * MARKER_SPACING;
+        int markerZ = originZ + gz * MARKER_SPACING;
+        long markerHash = Mth.getSeed(gx, 0, gz) ^ activeWorldSeed;
+        int markerId = (int) (markerHash ^ (markerHash >>> 32));
         if (markerId == 0) markerId = 1;
         while (MARKERS.containsKey(markerId)) markerId++;
 
-        OceanMarker m = new OceanMarker(markerId, mx, mz, false);
-        MARKERS.put(markerId, m);
-        if (anyLevel != null) {
-          validateMarkerNonBlocking(anyLevel, m);
-        }
-        addedAny = true;
+        OceanMarker marker = new OceanMarker(markerId, markerX, markerZ, false);
+        MARKERS.put(markerId, marker);
+        MARKERS_BY_GRID.put(gridKey, marker);
         dirty = true;
       }
-    }
-
-    if (addedAny && anyLevel != null) {
-      flowGraphDirty = true;
     }
   }
 
@@ -365,10 +376,10 @@ public final class OceanWaveMarkerField {
       return mc.getSingleplayerServer().getWorldData().worldGenOptions().seed();
     }
     if (mc.getCurrentServer() != null) {
-      String ip = mc.getCurrentServer().ip;
-      long h = 1125899906842597L;
-      for (int i = 0; i < ip.length(); i++) h = 31L * h + ip.charAt(i);
-      return h;
+      String serverIp = mc.getCurrentServer().ip;
+      long hash = 1125899906842597L;
+      for (int idx = 0; serverIp.length() != idx; idx++) hash = 31L * hash + serverIp.charAt(idx);
+      return hash;
     }
     return level.dimension().location().toString().hashCode();
   }
@@ -380,129 +391,160 @@ public final class OceanWaveMarkerField {
     int centerX = (centerCx << 4) + 8;
     int centerZ = (centerCz << 4) + 8;
     populateGridInRadius(level, centerX, centerZ, 1200);
+    queueMarkerAnd8Neighbors(level, centerX, centerZ);
+    drainMarkerRegistrationQueue(level);
     tickPregeneration(level);
 
-    if (flowGraphDirty && !pregenActive && !flowSolveInFlight) {
-      long now = System.currentTimeMillis();
-      if ((now - lastFlowGraphSolveMs) > 350L) {
-        lastFlowGraphSolveMs = now;
+    boolean registrationSettled = MARKER_REG_QUEUE.isEmpty() && !markerRegInFlight;
+    if (flowGraphDirty && registrationSettled && !pregenActive && !flowSolveInFlight) {
+      long nowMs = System.currentTimeMillis();
+      if ((nowMs - lastFlowGraphSolveMs) > 350L) {
+        lastFlowGraphSolveMs = nowMs;
         flowGraphDirty = false;
         scheduleAsyncFlowGraphSolve(level, centerCx, centerCz);
       }
     }
   }
 
-  public static int addDynamicMarker(int wx, int wz) {
-    int id = nextDynamicId--;
-    MARKERS.put(id, new OceanMarker(id, wx, wz, true));
+  private static void queueMarkerAnd8Neighbors(ClientLevel level, int playerX, int playerZ) {
+    if (level == null || MARKERS.isEmpty()) return;
+    int centerGx = Math.round((float) (playerX - originX) / MARKER_SPACING);
+    int centerGz = Math.round((float) (playerZ - originZ) / MARKER_SPACING);
+
+    OceanMarker centerMarker = MARKERS_BY_GRID.get(packChunk(centerGx, centerGz));
+    if (centerMarker != null && !centerMarker.isRegistered() && !MARKER_REG_QUEUE.contains(centerMarker)) {
+      MARKER_REG_QUEUE.addFirst(centerMarker);
+    }
+    for (int dir = 0; 8 != dir; dir++) {
+      OceanMarker neighbor = MARKERS_BY_GRID.get(packChunk(centerGx + NEIGHBOR_8_GX[dir], centerGz + NEIGHBOR_8_GZ[dir]));
+      if (neighbor != null && !neighbor.isRegistered() && !MARKER_REG_QUEUE.contains(neighbor)) {
+        MARKER_REG_QUEUE.addLast(neighbor);
+      }
+    }
+  }
+
+  private static void drainMarkerRegistrationQueue(ClientLevel level) {
+    if (MARKER_REG_QUEUE.isEmpty() || markerRegInFlight || level == null) return;
+    Minecraft mc = Minecraft.getInstance();
+    var server = mc.getSingleplayerServer();
+    if (server == null) return;
+    ServerLevel serverLevel = server.getLevel(level.dimension());
+    if (serverLevel == null) return;
+
+    ArrayList<OceanMarker> batch = new ArrayList<>(4);
+    while (4 > batch.size() && !MARKER_REG_QUEUE.isEmpty()) {
+      OceanMarker next = MARKER_REG_QUEUE.pollFirst();
+      if (next != null && !next.isRegistered() && MARKERS.containsKey(next.id)) {
+        batch.add(next);
+      }
+    }
+    if (batch.isEmpty()) return;
+
+    markerRegInFlight = true;
+    server.execute(() -> {
+      try {
+        int newlyRegisteredCount = 0;
+        for (OceanMarker target : batch) {
+          if (target.isRegistered() || !MARKERS.containsKey(target.id)) continue;
+          int chunkX = target.x >> 4;
+          int chunkZ = target.z >> 4;
+          serverLevel.setChunkForced(chunkX, chunkZ, true);
+          try {
+            var chunkAccess = serverLevel.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, true);
+            if (chunkAccess instanceof LevelChunk fullChunk) {
+              registerSingleMarkerFromServerChunk(serverLevel, fullChunk, target);
+              newlyRegisteredCount++;
+            }
+          } finally {
+            serverLevel.setChunkForced(chunkX, chunkZ, false);
+          }
+        }
+        if (newlyRegisteredCount > 0) {
+          flowGraphDirty = true;
+          dirty = true;
+        }
+      } finally {
+        markerRegInFlight = false;
+      }
+    });
+  }
+
+
+  private static boolean registerSingleMarkerFromServerChunk(ServerLevel serverLevel, LevelChunk chunk, OceanMarker marker) {
+    int chunkX = chunk.getPos().x;
+    int chunkZ = chunk.getPos().z;
+    long chunkKey = packChunk(chunkX, chunkZ);
+    int seaLevel = serverLevel.getSeaLevel();
+    int baseX = chunkX << 4;
+    int baseZ = chunkZ << 4;
+    int dryLandCount = 0;
+    BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
+
+    for (int localZ = 0; 16 != localZ; localZ += 2) {
+      for (int localX = 0; 16 != localX; localX += 2) {
+        int topY = Math.max(seaLevel + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, localX, localZ));
+        boolean hasWater = false;
+        for (int worldY = topY; worldY >= seaLevel - 8; worldY--) {
+          probe.set(baseX + localX, worldY, baseZ + localZ);
+          var state = chunk.getBlockState(probe);
+          if (state.isAir()) continue;
+          if (state.getFluidState().is(FluidTags.WATER)) {
+            hasWater = true;
+            break;
+          }
+          if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) continue;
+          break;
+        }
+        if (!hasWater) dryLandCount++;
+      }
+    }
+
+    synchronized (SCANNED_CHUNKS) {
+      SCANNED_CHUNKS.add(chunkKey);
+    }
+    var biome = serverLevel.getBiome(new BlockPos(marker.x, seaLevel - 1, marker.z));
+    boolean isOceanBiome = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
+    boolean isValid = 4 > dryLandCount && isOceanBiome;
+    if (!isValid) {
+      synchronized (LANDMASS_CORE_CHUNKS) {
+        LANDMASS_CORE_CHUNKS.add(chunkKey);
+      }
+    }
+
+    marker.setValidOceanMarker(isValid);
+    marker.setResolvedSourceMarkerId(isValid ? marker.id : -1);
+    marker.setRegistered(true);
+    return isValid;
+  }
+
+  public static int addDynamicMarker(int worldX, int worldZ) {
+    int markerId = nextDynamicId--;
+    OceanMarker marker = new OceanMarker(markerId, worldX, worldZ, true);
+    marker.setValidOceanMarker(true);
+    marker.setRegistered(true);
+    marker.setResolvedSourceMarkerId(markerId);
+    MARKERS.put(markerId, marker);
     Minecraft mc = Minecraft.getInstance();
     if (mc.level != null) resolveMarkerFlowGraph(mc.level);
     dirty = true;
-    return id;
+    return markerId;
   }
 
   public static void removeMarker(int markerId) {
-    if (MARKERS.remove(markerId) == null) return;
-    var it = LOCKED_CHUNK_MASKS.long2LongEntrySet().fastIterator();
-    while (it.hasNext()) {
-      if (unpackMarkerId(it.next().getLongValue()) == markerId) it.remove();
+    OceanMarker removed = MARKERS.remove(markerId);
+    if (removed == null) return;
+    if (!removed.isDynamic()) {
+      int gx = Math.floorDiv(removed.x - originX, MARKER_SPACING);
+      int gz = Math.floorDiv(removed.z - originZ, MARKER_SPACING);
+      MARKERS_BY_GRID.remove(packChunk(gx, gz));
+    }
+    var iter = LOCKED_CHUNK_MASKS.long2LongEntrySet().fastIterator();
+    while (iter.hasNext()) {
+      if (unpackMarkerId(iter.next().getLongValue()) == markerId) iter.remove();
     }
     Minecraft mc = Minecraft.getInstance();
     if (mc.level != null) resolveMarkerFlowGraph(mc.level);
     dirty = true;
-  }
-
-
-  public static void resolveMarkerFlowGraph(Level anyLevel) {
-    Minecraft mc = Minecraft.getInstance();
-    if (MARKERS.isEmpty()) return;
-    int centerCx = (mc.player != null) ? mc.player.chunkPosition().x : (originX >> 4);
-    int centerCz = (mc.player != null) ? mc.player.chunkPosition().z : (originZ >> 4);
-    int seaLevel = (anyLevel != null) ? anyLevel.getSeaLevel() : 63;
-
-    OceanMarker[] markerSnapshot = MARKERS.values().toArray(new OceanMarker[0]);
-    if (anyLevel != null) {
-      preScanLoadedMarkerChunksOnMainThread(anyLevel, markerSnapshot, centerCx, centerCz);
-    }
-
-    LongOpenHashSet scannedSnapshot;
-    LongOpenHashSet landChunksSnapshot;
-    LongOpenHashSet land4mSnapshot;
-    Long2LongOpenHashMap lockedSnapshot;
-    Long2LongOpenHashMap flowSnapshot;
-    synchronized (SCANNED_CHUNKS) {
-      scannedSnapshot = new LongOpenHashSet(SCANNED_CHUNKS);
-    }
-    synchronized (LANDMASS_CORE_CHUNKS) {
-      landChunksSnapshot = new LongOpenHashSet(LANDMASS_CORE_CHUNKS);
-    }
-    synchronized (LANDMASS_CELLS_4M) {
-      land4mSnapshot = new LongOpenHashSet(LANDMASS_CELLS_4M);
-    }
-    lockedSnapshot = new Long2LongOpenHashMap(LOCKED_CHUNK_MASKS);
-    flowSnapshot = new Long2LongOpenHashMap(CHUNK_FLOW_PACKED);
-    flowSnapshot.defaultReturnValue(0L);
-
-    solveLocalFlowGraphAsync(
-      markerSnapshot, scannedSnapshot, landChunksSnapshot, land4mSnapshot,
-      lockedSnapshot, flowSnapshot, centerCx, centerCz, seaLevel
-    );
-  }
-
-  private static void applyFlowFieldToChunk(
-    Level anyLevel, int cx, int cz, int markerId, float flowDirX, float flowDirZ, float totalDist
-  ) {
-    long key = packChunk(cx, cz);
-    long existing = LOCKED_CHUNK_MASKS.get(key);
-    boolean hasLandOrShallow = ((existing & MASK_VALID) != 0L && (existing & MASK_HAS_LAND) != 0L)
-      || LANDMASS_CORE_CHUNKS.contains(key);
-
-    float centerDist = sampleSmoothLandmassDist((cx << 4) + 8.0f, (cz << 4) + 8.0f);
-    boolean isCore = isStrictLandChunk(anyLevel, cx, cz);
-    boolean inOrangeBuffer = !isCore && (centerDist <= LANDMASS_BUFFER_BLOCKS);
-
-    float dirX = flowDirX;
-    float dirZ = flowDirZ;
-
-    if (inOrangeBuffer) {
-      float edgeDirX = 0.0f;
-      float edgeDirZ = 0.0f;
-      for (int dz = -2; 2 >= dz; dz++) {
-        for (int dx = -2; 2 >= dx; dx++) {
-          if (dx == 0 && dz == 0) continue;
-          if (LANDMASS_CORE_CHUNKS.contains(packChunk(cx + dx, cz + dz))) {
-            float inv = 1.0f / (dx * dx + dz * dz);
-            edgeDirX += dx * inv;
-            edgeDirZ += dz * inv;
-          }
-        }
-      }
-      float eLen = Mth.sqrt(edgeDirX * edgeDirX + edgeDirZ * edgeDirZ);
-      if (eLen > 1.0e-3f) {
-        edgeDirX /= eLen;
-        edgeDirZ /= eLen;
-        dirX = Mth.lerp(0.35f, dirX, edgeDirX);
-        dirZ = Mth.lerp(0.35f, dirZ, edgeDirZ);
-        float nLen = Mth.sqrt(dirX * dirX + dirZ * dirZ);
-        if (nLen > 1.0e-3f) {
-          dirX /= nLen;
-          dirZ /= nLen;
-        }
-      }
-    }
-
-    LOCKED_CHUNK_MASKS.put(key, packChunkMask(markerId, dirX, dirZ, totalDist, inOrangeBuffer, isCore, hasLandOrShallow, true));
-  }
-
-  private static float sampleTravelDistAtChunk(int cx, int cz, float fallbackDist) {
-    long key = packChunk(cx, cz);
-    float d = unpackFlowD1(CHUNK_FLOW_PACKED.get(key));
-    if (d >= 0.0f) return d;
-    long mask = LOCKED_CHUNK_MASKS.get(key);
-    if ((mask & MASK_VALID) != 0L && (mask & MASK_OCEAN_REACHABLE) != 0L) {
-      return unpackDist(mask);
-    }
-    return fallbackDist;
   }
 
   private static void saveToDisk() {
@@ -515,33 +557,34 @@ public final class OceanWaveMarkerField {
     final int snapOriginX = originX;
     final int snapOriginZ = originZ;
 
-    final int mCount = MARKERS.size();
-    final int[] mIds = new int[mCount];
-    final int[] mXs = new int[mCount];
-    final int[] mZs = new int[mCount];
-    final byte[] mFlags = new byte[mCount];
-    int mi = 0;
-    for (OceanMarker m : MARKERS.values()) {
-      mIds[mi] = m.id;
-      mXs[mi] = m.x;
-      mZs[mi] = m.z;
-      mFlags[mi] = (byte) ((m.isDynamic() ? 1 : 0) | (m.isValidOceanMarker() ? 2 : 0));
-      mi++;
+    final int markerCount = MARKERS.size();
+    final int[] markerIds = new int[markerCount];
+    final int[] markerXs = new int[markerCount];
+    final int[] markerZs = new int[markerCount];
+    final byte[] markerFlags = new byte[markerCount];
+    int idx = 0;
+    for (OceanMarker marker : MARKERS.values()) {
+      markerIds[idx] = marker.id;
+      markerXs[idx] = marker.x;
+      markerZs[idx] = marker.z;
+      markerFlags[idx] = (byte) ((marker.isDynamic() ? 1 : 0)
+        | (marker.isValidOceanMarker() ? 2 : 0)
+        | (marker.isRegistered() ? 4 : 0));
+      idx++;
     }
 
     final long[] snapCells = EVALUATED_GRID_CELLS.toLongArray();
-
-    final int cCount = LOCKED_CHUNK_MASKS.size();
-    final long[] cKeys = new long[cCount];
-    final long[] cMasks = new long[cCount];
-    final long[] cFlows = new long[cCount];
-    int ci = 0;
+    final int chunkCount = LOCKED_CHUNK_MASKS.size();
+    final long[] chunkKeys = new long[chunkCount];
+    final long[] chunkMasks = new long[chunkCount];
+    final long[] chunkFlows = new long[chunkCount];
+    int chunkIdx = 0;
     for (var entry : LOCKED_CHUNK_MASKS.long2LongEntrySet()) {
-      long k = entry.getLongKey();
-      cKeys[ci] = k;
-      cMasks[ci] = entry.getLongValue();
-      cFlows[ci] = CHUNK_FLOW_PACKED.get(k);
-      ci++;
+      long key = entry.getLongKey();
+      chunkKeys[chunkIdx] = key;
+      chunkMasks[chunkIdx] = entry.getLongValue();
+      chunkFlows[chunkIdx] = CHUNK_FLOW_PACKED.get(key);
+      chunkIdx++;
     }
 
     final long[] snapLand4m;
@@ -557,20 +600,20 @@ public final class OceanWaveMarkerField {
           out.writeBoolean(snapHasOrigin);
           out.writeInt(snapOriginX);
           out.writeInt(snapOriginZ);
-          out.writeInt(mCount);
-          for (int i = 0; mCount != i; i++) {
-            out.writeInt(mIds[i]);
-            out.writeInt(mXs[i]);
-            out.writeInt(mZs[i]);
-            out.writeByte(mFlags[i]);
+          out.writeInt(markerCount);
+          for (int i = 0; markerCount != i; i++) {
+            out.writeInt(markerIds[i]);
+            out.writeInt(markerXs[i]);
+            out.writeInt(markerZs[i]);
+            out.writeByte(markerFlags[i]);
           }
           out.writeInt(snapCells.length);
           for (int i = 0; snapCells.length != i; i++) out.writeLong(snapCells[i]);
-          out.writeInt(cCount);
-          for (int i = 0; cCount != i; i++) {
-            out.writeLong(cKeys[i]);
-            out.writeLong(cMasks[i]);
-            out.writeLong(cFlows[i]);
+          out.writeInt(chunkCount);
+          for (int i = 0; chunkCount != i; i++) {
+            out.writeLong(chunkKeys[i]);
+            out.writeLong(chunkMasks[i]);
+            out.writeLong(chunkFlows[i]);
           }
           out.writeInt(snapLand4m.length);
           for (int i = 0; snapLand4m.length != i; i++) out.writeLong(snapLand4m[i]);
@@ -581,8 +624,6 @@ public final class OceanWaveMarkerField {
       }
     });
   }
-
-
   private static void loadFromDisk() {
     if (activeCacheFile == null || !Files.exists(activeCacheFile)) return;
     try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(activeCacheFile)))) {
@@ -594,22 +635,33 @@ public final class OceanWaveMarkerField {
       int markerCount = in.readInt();
       for (int i = 0; markerCount != i; i++) {
         int id = in.readInt();
-        int x = in.readInt();
-        int z = in.readInt();
+        int wx = in.readInt();
+        int wz = in.readInt();
         boolean dyn;
         boolean valid = false;
+        boolean registered = false;
         if (magic == 0x48435735) {
-          int fl = in.readUnsignedByte();
-          dyn = (fl & 1) != 0;
-          valid = (fl & 2) != 0;
+          int flags = in.readUnsignedByte();
+          dyn = (flags & 1) != 0;
+          valid = (flags & 2) != 0;
+          registered = (flags & 4) != 0 || valid;
         } else {
           dyn = in.readBoolean();
-          if (magic == 0x48435734) valid = in.readBoolean();
+          if (magic == 0x48435734) {
+            valid = in.readBoolean();
+            registered = valid;
+          }
         }
-        OceanMarker m = new OceanMarker(id, x, z, dyn);
-        m.setValidOceanMarker(valid);
-        if (valid) m.setResolvedSourceMarkerId(id);
-        MARKERS.put(id, m);
+        OceanMarker marker = new OceanMarker(id, wx, wz, dyn);
+        marker.setValidOceanMarker(valid);
+        marker.setRegistered(registered);
+        if (valid) marker.setResolvedSourceMarkerId(id);
+        MARKERS.put(id, marker);
+        if (!dyn && hasOrigin) {
+          int gx = Math.floorDiv(wx - originX, MARKER_SPACING);
+          int gz = Math.floorDiv(wz - originZ, MARKER_SPACING);
+          MARKERS_BY_GRID.put(packChunk(gx, gz), marker);
+        }
         if (dyn && nextDynamicId >= id) nextDynamicId = id - 1;
       }
       int cellCount = in.readInt();
@@ -619,13 +671,13 @@ public final class OceanWaveMarkerField {
         long key = in.readLong();
         long mask = in.readLong();
         if (magic == 0x48435735) {
-          long fl = in.readLong();
-          if (fl != 0L) CHUNK_FLOW_PACKED.put(key, fl);
+          long flow = in.readLong();
+          if (flow != 0L) CHUNK_FLOW_PACKED.put(key, flow);
         } else if (magic == 0x48435734) {
-          float d1 = in.readFloat();
-          float d2 = in.readFloat();
-          float bl = in.readFloat();
-          if (d1 >= 0.0f) CHUNK_FLOW_PACKED.put(key, packFlowData(d1, d2, bl));
+          float dist1 = in.readFloat();
+          float dist2 = in.readFloat();
+          float blend = in.readFloat();
+          if (dist1 >= 0.0f) CHUNK_FLOW_PACKED.put(key, packFlowData(dist1, dist2, blend));
         } else if ((mask & MASK_OCEAN_REACHABLE) != 0L) {
           CHUNK_FLOW_PACKED.put(key, packFlowData(unpackDist(mask), -1.0f, 0.0f));
         }
@@ -638,73 +690,70 @@ public final class OceanWaveMarkerField {
     } catch (Throwable ignored) {}
   }
 
-
-  public static void stampLandmassBlock(int wx, int wz) {
-    int gx = wx >> 2;
-    int gz = wz >> 2;
+  public static void stampLandmassBlock(int worldX, int worldZ) {
+    int cellX = worldX >> 2;
+    int cellZ = worldZ >> 2;
     boolean added;
     synchronized (LANDMASS_CELLS_4M) {
-      added = LANDMASS_CELLS_4M.add(packChunk(gx, gz));
+      added = LANDMASS_CELLS_4M.add(packChunk(cellX, cellZ));
     }
     if (added) {
-      for (int dz = -8; 8 >= dz; dz++) {
-        for (int dx = -8; 8 >= dx; dx++) {
-          int nx = gx + dx;
-          int nz = gz + dz;
-          SMOOTH_LAND_DIST_4M.remove(packChunk(nx, nz));
-          LAND_CACHE_KEYS[((nz & LAND_CACHE_MASK) << 8) | (nx & LAND_CACHE_MASK)] = Long.MIN_VALUE;
-        }
-      }
+      landCacheEpoch++;
       invalidateFastWaveGrid();
     }
   }
 
-  public static float sampleSmoothLandmassDist(float wx, float wz) {
-    if (LANDMASS_CELLS_4M.isEmpty()) return 64.0f;
-    float fx = wx * 0.25f - 0.5f;
-    float fz = wz * 0.25f - 0.5f;
-    int gx0 = Mth.floor(fx);
-    int gz0 = Mth.floor(fz);
-    float tx = fx - gx0;
-    float tz = fz - gz0;
 
-    float d00 = getOrComputeCellDist4m(gx0, gz0);
-    float d10 = getOrComputeCellDist4m(gx0 + 1, gz0);
-    float d01 = getOrComputeCellDist4m(gx0, gz0 + 1);
-    float d11 = getOrComputeCellDist4m(gx0 + 1, gz0 + 1);
-    return Mth.lerp(tz, Mth.lerp(tx, d00, d10), Mth.lerp(tx, d01, d11));
+  public static float sampleSmoothLandmassDist(float worldX, float worldZ) {
+    if (LANDMASS_CELLS_4M.isEmpty()) return 64.0f;
+    float fracX = worldX * 0.25f - 0.5f;
+    float fracZ = worldZ * 0.25f - 0.5f;
+    int cellX0 = Mth.floor(fracX);
+    int cellZ0 = Mth.floor(fracZ);
+    float lerpX = fracX - cellX0;
+    float lerpZ = fracZ - cellZ0;
+
+    float d00 = getOrComputeCellDist4m(cellX0, cellZ0);
+    float d10 = getOrComputeCellDist4m(cellX0 + 1, cellZ0);
+    float d01 = getOrComputeCellDist4m(cellX0, cellZ0 + 1);
+    float d11 = getOrComputeCellDist4m(cellX0 + 1, cellZ0 + 1);
+    return Mth.lerp(lerpZ, Mth.lerp(lerpX, d00, d10), Mth.lerp(lerpX, d01, d11));
   }
 
-  private static float getOrComputeCellDist4m(int gx, int gz) {
-    long key = packChunk(gx, gz);
-    int slot = ((gz & LAND_CACHE_MASK) << 8) | (gx & LAND_CACHE_MASK);
-    if (LAND_CACHE_KEYS[slot] == key) {
+  private static float getOrComputeCellDist4m(int cellX, int cellZ) {
+    long key = packChunk(cellX, cellZ);
+    int slot = ((cellX * 73856093) ^ (cellZ * 19349663)) & LAND_CACHE_MASK;
+    int epoch = landCacheEpoch;
+    if (LAND_CACHE_KEYS[slot] == key && LAND_CACHE_EPOCH[slot] == epoch) {
       return LAND_CACHE_VALS[slot];
     }
-    float cached = SMOOTH_LAND_DIST_4M.get(key);
-    if (cached >= 0.0f) {
-      LAND_CACHE_KEYS[slot] = key;
-      LAND_CACHE_VALS[slot] = cached;
-      return cached;
+
+    boolean isLandCell;
+    synchronized (LANDMASS_CELLS_4M) {
+      isLandCell = LANDMASS_CELLS_4M.contains(key);
     }
-    if (LANDMASS_CELLS_4M.contains(key)) {
-      SMOOTH_LAND_DIST_4M.put(key, 0.0f);
-      LAND_CACHE_KEYS[slot] = key;
+    if (isLandCell) {
       LAND_CACHE_VALS[slot] = 0.0f;
+      LAND_CACHE_KEYS[slot] = key;
+      LAND_CACHE_EPOCH[slot] = epoch;
       return 0.0f;
     }
+
     float distBlocks = 32.0f;
     byte[] lutX = SPIRAL_4M_DX;
     byte[] lutZ = SPIRAL_4M_DZ;
-    for (int i = 0, n = lutX.length; i != n; i++) {
-      if (LANDMASS_CELLS_4M.contains(packChunk(gx + lutX[i], gz + lutZ[i]))) {
-        distBlocks = SPIRAL_4M_DIST[i];
-        break;
+    synchronized (LANDMASS_CELLS_4M) {
+      for (int idx = 0, len = lutX.length; idx != len; idx++) {
+        if (LANDMASS_CELLS_4M.contains(packChunk(cellX + lutX[idx], cellZ + lutZ[idx]))) {
+          distBlocks = SPIRAL_4M_DIST[idx];
+          break;
+        }
       }
     }
-    SMOOTH_LAND_DIST_4M.put(key, distBlocks);
-    LAND_CACHE_KEYS[slot] = key;
+
     LAND_CACHE_VALS[slot] = distBlocks;
+    LAND_CACHE_KEYS[slot] = key;
+    LAND_CACHE_EPOCH[slot] = epoch;
     return distBlocks;
   }
 
@@ -712,11 +761,10 @@ public final class OceanWaveMarkerField {
   public static OceanMarker getMarker(int markerId) {
     return MARKERS.get(markerId);
   }
-
-  private static float evalChunkFlowWave(int cx, int cz, float wx, float wz, float t) {
-    long mask = LOCKED_CHUNK_MASKS.get(packChunk(cx, cz));
+  private static float evalChunkFlowWave(int chunkX, int chunkZ, float worldX, float worldZ, float timeScaled) {
+    long mask = LOCKED_CHUNK_MASKS.get(packChunk(chunkX, chunkZ));
     if ((mask & MASK_VALID) == 0L || (mask & MASK_OCEAN_REACHABLE) == 0L) {
-      float fallbackPhase = ((wx * 0.7071f + wz * 0.7071f) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+      float fallbackPhase = ((worldX * 0.7071f + worldZ * 0.7071f) * 0.25f - timeScaled * 1.15f) * RAD_TO_LUT;
       return SIN_LUT[((int) fallbackPhase) & 511] * 1.60f + 0.28f;
     }
 
@@ -724,30 +772,29 @@ public final class OceanWaveMarkerField {
     float dirZ = unpackDirZ(mask);
     float baseDist = unpackDist(mask);
 
-    float localX = wx - ((cx << 4) + 8.0f);
-    float localZ = wz - ((cz << 4) + 8.0f);
-    float along = localX * dirX + localZ * dirZ;
-    float perp = -localX * dirZ + localZ * dirX;
+    float localX = worldX - ((chunkX << 4) + 8.0f);
+    float localZ = worldZ - ((chunkZ << 4) + 8.0f);
+    float alongDist = localX * dirX + localZ * dirZ;
+    float perpDist = -localX * dirZ + localZ * dirX;
 
-    float travelDist = baseDist + along;
-    float a1 = (perp * 0.045f + travelDist * 0.02f) * RAD_TO_LUT;
-    float a2 = (perp * 0.028f - travelDist * 0.015f) * RAD_TO_LUT;
-    float organicWarp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
-    float phase = ((travelDist + organicWarp) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+    float travelDist = baseDist + alongDist;
+    float angle1 = (perpDist * 0.045f + travelDist * 0.02f) * RAD_TO_LUT;
+    float angle2 = (perpDist * 0.028f - travelDist * 0.015f) * RAD_TO_LUT;
+    float organicWarp = SIN_LUT[((int) angle1) & 511] * 1.35f + COS_LUT[((int) angle2) & 511] * 0.90f;
+    float phase = ((travelDist + organicWarp) * 0.25f - timeScaled * 1.15f) * RAD_TO_LUT;
     return SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f;
   }
 
-
-  private static float evalWaveFromTravelDist(float travelDist, float wx, float wz, float t) {
-    float a1 = (wx * 0.032f + wz * 0.028f + travelDist * 0.018f) * RAD_TO_LUT;
-    float a2 = (wx * 0.024f - wz * 0.035f - travelDist * 0.014f) * RAD_TO_LUT;
-    float organicWarp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
-    float phase = ((travelDist + organicWarp) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+  private static float evalWaveFromTravelDist(float travelDist, float worldX, float worldZ, float timeScaled) {
+    float angle1 = (worldX * 0.032f + worldZ * 0.028f + travelDist * 0.018f) * RAD_TO_LUT;
+    float angle2 = (worldX * 0.024f - worldZ * 0.035f - travelDist * 0.014f) * RAD_TO_LUT;
+    float organicWarp = SIN_LUT[((int) angle1) & 511] * 1.35f + COS_LUT[((int) angle2) & 511] * 0.90f;
+    float phase = ((travelDist + organicWarp) * 0.25f - timeScaled * 1.15f) * RAD_TO_LUT;
     return SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f;
   }
 
-  public static boolean evaluateChunkDeltas16x16(int cx, int cz, float t, float waveAmp, byte[] outDeltas) {
-    int slot = getOrBuildWaveGridSlot(cx, cz);
+  public static boolean evaluateChunkDeltas16x16(int chunkX, int chunkZ, float timeScaled, float waveAmp, byte[] outDeltas) {
+    int slot = getOrBuildWaveGridSlot(chunkX, chunkZ);
     long mask = GRID_MASKS[slot];
     if ((mask & MASK_VALID) == 0L || (mask & MASK_OCEAN_REACHABLE) == 0L) return false;
     if ((mask & (MASK_IN_BUFFER | MASK_IS_CORE | MASK_HAS_LAND)) != 0L) return false;
@@ -755,135 +802,131 @@ public final class OceanWaveMarkerField {
     float d00 = GRID_D00[slot];
     if (0.0f > d00) return false;
     if (LANDMASS_BUFFER_BLOCKS > GRID_LAND_D00[slot]
-    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D10[slot]
-    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D01[slot]
-    || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D11[slot]) {
+      || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D10[slot]
+      || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D01[slot]
+      || LANDMASS_BUFFER_BLOCKS > GRID_LAND_D11[slot]) {
       return false;
     }
 
-    float d10 = GRID_D10[slot], d01 = GRID_D01[slot], d11 = GRID_D11[slot];
     float b00 = GRID_B00[slot], b10 = GRID_B10[slot], b01 = GRID_B01[slot], b11 = GRID_B11[slot];
-    float s00 = GRID_S00[slot], s10 = GRID_S10[slot], s01 = GRID_S01[slot], s11 = GRID_S11[slot];
     boolean hasBlend = (b00 > 0.01f || b10 > 0.01f || b01 > 0.01f || b11 > 0.01f);
 
-    int baseX = cx << 4;
-    int baseZ = cz << 4;
-    float tShift = t * 1.15f;
+    int baseX = chunkX << 4;
+    int baseZ = chunkZ << 4;
+    float timeShift = timeScaled * 1.15f;
 
-    for (int lz = 0; 16 != lz; lz++) {
-      float tz = (lz - 7.5f) * 0.0625f;
+    for (int localZ = 0; 16 != localZ; localZ++) {
+      float fracZ = (localZ - 7.5f) * 0.0625f;
       int rowSlot = slot;
-      float tzLocal = tz;
-      if (0.0f > tz) {
-        rowSlot = getOrBuildWaveGridSlot(cx, cz - 1);
-        tzLocal = tz + 1.0f;
+      float lerpZ = fracZ;
+      if (0.0f > fracZ) {
+        rowSlot = getOrBuildWaveGridSlot(chunkX, chunkZ - 1);
+        lerpZ = fracZ + 1.0f;
       }
-      float wz = baseZ + lz + 0.5f;
-      int rowBase = lz << 4;
+      float worldZ = baseZ + localZ + 0.5f;
+      int rowBase = localZ << 4;
 
-      for (int lx = 0; 16 != lx; lx++) {
-        float tx = (lx - 7.5f) * 0.0625f;
-        int cSlot = rowSlot;
-        float txLocal = tx;
-        if (0.0f > tx) {
-          cSlot = getOrBuildWaveGridSlot(cx - 1, (0.0f > tz) ? (cz - 1) : cz);
-          txLocal = tx + 1.0f;
+      for (int localX = 0; 16 != localX; localX++) {
+        float fracX = (localX - 7.5f) * 0.0625f;
+        int cellSlot = rowSlot;
+        float lerpX = fracX;
+        if (0.0f > fracX) {
+          cellSlot = getOrBuildWaveGridSlot(chunkX - 1, (0.0f > fracZ) ? (chunkZ - 1) : chunkZ);
+          lerpX = fracX + 1.0f;
         }
-        float cd00 = GRID_D00[cSlot];
-        if (0.0f > cd00) return false;
+        float cellD00 = GRID_D00[cellSlot];
+        if (0.0f > cellD00) return false;
 
-        float dTop = cd00 + (GRID_D10[cSlot] - cd00) * txLocal;
-        float dBot = GRID_D01[cSlot] + (GRID_D11[cSlot] - GRID_D01[cSlot]) * txLocal;
-        float travel = dTop + (dBot - dTop) * tzLocal;
+        float dTop = cellD00 + (GRID_D10[cellSlot] - cellD00) * lerpX;
+        float dBot = GRID_D01[cellSlot] + (GRID_D11[cellSlot] - GRID_D01[cellSlot]) * lerpX;
+        float travel = dTop + (dBot - dTop) * lerpZ;
 
         if (hasBlend) {
-          float cb00 = GRID_B00[cSlot];
-          float bTop = cb00 + (GRID_B10[cSlot] - cb00) * txLocal;
-          float bBot = GRID_B01[cSlot] + (GRID_B11[cSlot] - GRID_B01[cSlot]) * txLocal;
-          float blend2 = bTop + (bBot - bTop) * tzLocal;
+          float cellB00 = GRID_B00[cellSlot];
+          float bTop = cellB00 + (GRID_B10[cellSlot] - cellB00) * lerpX;
+          float bBot = GRID_B01[cellSlot] + (GRID_B11[cellSlot] - GRID_B01[cellSlot]) * lerpX;
+          float blend2 = bTop + (bBot - bTop) * lerpZ;
           if (blend2 > 0.01f) {
-            float cs00 = GRID_S00[cSlot];
-            float sTop = cs00 + (GRID_S10[cSlot] - cs00) * txLocal;
-            float sBot = GRID_S01[cSlot] + (GRID_S11[cSlot] - GRID_S01[cSlot]) * txLocal;
-            float travel2 = sTop + (sBot - sTop) * tzLocal;
-            float h = Mth.clamp(0.5f + 0.5f * (travel2 - travel) * 0.035714287f, 0.0f, 1.0f);
-            travel = Mth.lerp(h, travel2, travel) - 28.0f * h * (1.0f - h);
+            float cellS00 = GRID_S00[cellSlot];
+            float sTop = cellS00 + (GRID_S10[cellSlot] - cellS00) * lerpX;
+            float sBot = GRID_S01[cellSlot] + (GRID_S11[cellSlot] - GRID_S01[cellSlot]) * lerpX;
+            float travel2 = sTop + (sBot - sTop) * lerpZ;
+            float smoothFactor = Mth.clamp(0.5f + 0.5f * (travel2 - travel) * 0.035714287f, 0.0f, 1.0f);
+            travel = Mth.lerp(smoothFactor, travel2, travel) - 28.0f * smoothFactor * (1.0f - smoothFactor);
           }
         }
 
-        float wx = baseX + lx + 0.5f;
-        float a1 = (wx * 0.032f + wz * 0.028f + travel * 0.018f) * RAD_TO_LUT;
-        float a2 = (wx * 0.024f - wz * 0.035f - travel * 0.014f) * RAD_TO_LUT;
-        float warp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
-        float phase = ((travel + warp) * 0.25f - tShift) * RAD_TO_LUT;
-        float h = (SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f) * waveAmp;
-        outDeltas[rowBase + lx] = (byte) ((h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0)));
+        float worldX = baseX + localX + 0.5f;
+        float angle1 = (worldX * 0.032f + worldZ * 0.028f + travel * 0.018f) * RAD_TO_LUT;
+        float angle2 = (worldX * 0.024f - worldZ * 0.035f - travel * 0.014f) * RAD_TO_LUT;
+        float warp = SIN_LUT[((int) angle1) & 511] * 1.35f + COS_LUT[((int) angle2) & 511] * 0.90f;
+        float phase = ((travel + warp) * 0.25f - timeShift) * RAD_TO_LUT;
+        float height = (SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f) * waveAmp;
+        outDeltas[rowBase + localX] = (byte) ((height > 1.35f) ? 2 : ((height > 0.58f) ? 1 : ((-0.58f > height) ? -1 : 0)));
       }
     }
     return true;
   }
 
-  public static float evaluateOpenOceanMarkerField(int cx, int cz, float wx, float wz, float t) {
-    float fx = (wx - 8.0f) * 0.0625f;
-    float fz = (wz - 8.0f) * 0.0625f;
-    int cx0 = (int) fx;
-    if (fx < cx0) cx0--;
-    int cz0 = (int) fz;
-    if (fz < cz0) cz0--;
+  public static float evaluateOpenOceanMarkerField(int chunkX, int chunkZ, float worldX, float worldZ, float timeScaled) {
+    float fracX = (worldX - 8.0f) * 0.0625f;
+    float fracZ = (worldZ - 8.0f) * 0.0625f;
+    int chunkX0 = (int) fracX;
+    if (fracX < chunkX0) chunkX0--;
+    int chunkZ0 = (int) fracZ;
+    if (fracZ < chunkZ0) chunkZ0--;
 
-    int slot = ((cz0 & WAVE_GRID_MASK) << 6) | (cx0 & WAVE_GRID_MASK);
-    long key = packChunk(cx0, cz0);
+    int slot = ((chunkZ0 & WAVE_GRID_MASK) << 6) | (chunkX0 & WAVE_GRID_MASK);
+    long key = packChunk(chunkX0, chunkZ0);
     if (GRID_CHUNK_KEYS[slot] != key || GRID_SLOT_EPOCH[slot] != waveGridEpoch) {
-      slot = getOrBuildWaveGridSlot(cx0, cz0);
+      slot = getOrBuildWaveGridSlot(chunkX0, chunkZ0);
     }
 
     float d00 = GRID_D00[slot];
     if (0.0f > d00) {
-      return evalChunkFlowWave(cx, cz, wx, wz, t);
+      return evalChunkFlowWave(chunkX, chunkZ, worldX, worldZ, timeScaled);
     }
 
-    float tx = fx - cx0;
-    float tz = fz - cz0;
+    float lerpX = fracX - chunkX0;
+    float lerpZ = fracZ - chunkZ0;
 
-    float dTop = d00 + (GRID_D10[slot] - d00) * tx;
-    float dBot = GRID_D01[slot] + (GRID_D11[slot] - GRID_D01[slot]) * tx;
-    float travel1 = dTop + (dBot - dTop) * tz;
+    float dTop = d00 + (GRID_D10[slot] - d00) * lerpX;
+    float dBot = GRID_D01[slot] + (GRID_D11[slot] - GRID_D01[slot]) * lerpX;
+    float travel1 = dTop + (dBot - dTop) * lerpZ;
 
     float b00 = GRID_B00[slot];
     if (b00 > 0.01f || GRID_B10[slot] > 0.01f || GRID_B01[slot] > 0.01f || GRID_B11[slot] > 0.01f) {
-      float bTop = b00 + (GRID_B10[slot] - b00) * tx;
-      float bBot = GRID_B01[slot] + (GRID_B11[slot] - GRID_B01[slot]) * tx;
-      float blend2 = bTop + (bBot - bTop) * tz;
+      float bTop = b00 + (GRID_B10[slot] - b00) * lerpX;
+      float bBot = GRID_B01[slot] + (GRID_B11[slot] - GRID_B01[slot]) * lerpX;
+      float blend2 = bTop + (bBot - bTop) * lerpZ;
       if (blend2 > 0.01f) {
         float s00 = GRID_S00[slot];
-        float sTop = s00 + (GRID_S10[slot] - s00) * tx;
-        float sBot = GRID_S01[slot] + (GRID_S11[slot] - GRID_S01[slot]) * tx;
-        float travel2 = sTop + (sBot - sTop) * tz;
-        float h = Mth.clamp(0.5f + 0.5f * (travel2 - travel1) * 0.035714287f, 0.0f, 1.0f);
-        travel1 = Mth.lerp(h, travel2, travel1) - 28.0f * h * (1.0f - h);
+        float sTop = s00 + (GRID_S10[slot] - s00) * lerpX;
+        float sBot = GRID_S01[slot] + (GRID_S11[slot] - GRID_S01[slot]) * lerpX;
+        float travel2 = sTop + (sBot - sTop) * lerpZ;
+        float smoothFactor = Mth.clamp(0.5f + 0.5f * (travel2 - travel1) * 0.035714287f, 0.0f, 1.0f);
+        travel1 = Mth.lerp(smoothFactor, travel2, travel1) - 28.0f * smoothFactor * (1.0f - smoothFactor);
       }
     }
 
-    return evalWaveFromTravelDist(travel1, wx, wz, t);
+    return evalWaveFromTravelDist(travel1, worldX, worldZ, timeScaled);
   }
-
-
   public static float evaluateOceanOrCoastHeightFast(
-    int cx, int cz, float wx, float wz, float contourPhase, int waterDepth, float t, float waveAmp
+    int chunkX, int chunkZ, float worldX, float worldZ, float contourPhase, int waterDepth, float timeScaled, float waveAmp
   ) {
-    float ringWave = evaluateOpenOceanMarkerField(cx, cz, wx, wz, t);
+    float ringWave = evaluateOpenOceanMarkerField(chunkX, chunkZ, worldX, worldZ, timeScaled);
     float landDist = (0.0f > contourPhase)
       ? (contourPhase * (1.0f / 0.78f))
-      : sampleFastChunkLandDist(cx, cz, wx, wz);
+      : sampleFastChunkLandDist(chunkX, chunkZ, worldX, worldZ);
 
     if (landDist >= LANDMASS_BUFFER_BLOCKS) {
       return ringWave * waveAmp;
     }
 
-    float u = Mth.clamp(landDist * INV_LANDMASS_BUFFER, 0.0f, 1.0f);
-    float orangeBlend = u * u * (3.0f - 2.0f * u);
+    float normDist = Mth.clamp(landDist * INV_LANDMASS_BUFFER, 0.0f, 1.0f);
+    float orangeBlend = normDist * normDist * (3.0f - 2.0f * normDist);
 
-    float shorePhase = ((20.0f - landDist) * 0.42f - t * 1.15f) * RAD_TO_LUT;
+    float shorePhase = ((20.0f - landDist) * 0.42f - timeScaled * 1.15f) * RAD_TO_LUT;
     float depthNorm = Mth.clamp((waterDepth - 1.0f) * 0.25f, 0.0f, 1.0f);
     float shoreAmp = 0.72f + 0.63f * depthNorm;
     float shoreWave = SIN_LUT[((int) shorePhase) & 511] * shoreAmp + 0.25f;
@@ -891,15 +934,14 @@ public final class OceanWaveMarkerField {
     return (shoreWave + (ringWave - shoreWave) * orangeBlend) * waveAmp;
   }
 
-
   public static long packChunkMask(
     int markerId, float dirX, float dirZ, float distFromMarker,
     boolean inLandmassBuffer, boolean isLandmassCore, boolean hasLandOrShallow,
     boolean oceanReachable
   ) {
-    double ang = Math.atan2(dirZ, dirX);
-    if (0.0 > ang) ang += Math.PI * 2.0;
-    int angleIdx = ((int) Math.round((ang * 512.0) / (Math.PI * 2.0))) & 511;
+    double angle = Math.atan2(dirZ, dirX);
+    if (0.0 > angle) angle += Math.PI * 2.0;
+    int angleIdx = ((int) Math.round((angle * 512.0) / (Math.PI * 2.0))) & 511;
     int distBits = Mth.clamp(Math.round(distFromMarker), 0, 1023);
 
     long mask = MASK_VALID
@@ -919,27 +961,27 @@ public final class OceanWaveMarkerField {
   public static float unpackDist(long mask) { return (float) ((mask >>> 41) & 1023L); }
   public static boolean unpackInBuffer(long mask) { return (mask & MASK_IN_BUFFER) != 0L; }
   public static boolean unpackIsCore(long mask) { return (mask & MASK_IS_CORE) != 0L; }
-  public static long getChunkMask(int cx, int cz) { return LOCKED_CHUNK_MASKS.get(packChunk(cx, cz)); }
+  public static long getChunkMask(int chunkX, int chunkZ) { return LOCKED_CHUNK_MASKS.get(packChunk(chunkX, chunkZ)); }
 
-  public static boolean isOceanReachableChunk(int cx, int cz) {
-    long mask = LOCKED_CHUNK_MASKS.get(packChunk(cx, cz));
+  public static boolean isOceanReachableChunk(int chunkX, int chunkZ) {
+    long mask = LOCKED_CHUNK_MASKS.get(packChunk(chunkX, chunkZ));
     return (mask & MASK_VALID) != 0L && (mask & MASK_OCEAN_REACHABLE) != 0L;
   }
 
-  public static boolean isPureOpenOceanChunk(int cx, int cz) {
-    long mask = LOCKED_CHUNK_MASKS.get(packChunk(cx, cz));
+  public static boolean isPureOpenOceanChunk(int chunkX, int chunkZ) {
+    long mask = LOCKED_CHUNK_MASKS.get(packChunk(chunkX, chunkZ));
     return (mask & MASK_VALID) != 0L
       && (mask & MASK_OCEAN_REACHABLE) != 0L
       && (mask & (MASK_IN_BUFFER | MASK_IS_CORE | MASK_HAS_LAND)) == 0L;
   }
 
   public static boolean applyCachedFieldToBrick(
-    com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick b
+    com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick brick
   ) {
-    long mask = LOCKED_CHUNK_MASKS.get(packChunk(b.bx >> 4, b.bz >> 4));
+    long mask = LOCKED_CHUNK_MASKS.get(packChunk(brick.bx >> 4, brick.bz >> 4));
     if ((mask & MASK_VALID) == 0L) return false;
     if ((mask & MASK_OCEAN_REACHABLE) == 0L) {
-      b.flags &= ~com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_OCEAN;
+      brick.flags &= ~com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_OCEAN;
       return false;
     }
 
@@ -947,28 +989,27 @@ public final class OceanWaveMarkerField {
       | com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_SWAMP
       | com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_CAVE
       | com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_NARROW;
-    b.flags = (b.flags & ~clearMask) | com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_OCEAN;
-    b.shoreDirX = unpackDirX(mask);
-    b.shoreDirZ = unpackDirZ(mask);
+    brick.flags = (brick.flags & ~clearMask) | com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVoxelSimulator.VoxelBrick.FLAG_OCEAN;
+    brick.shoreDirX = unpackDirX(mask);
+    brick.shoreDirZ = unpackDirZ(mask);
 
-    float landDist = sampleSmoothLandmassDist(b.bx + 0.5f, b.bz + 0.5f);
+    float landDist = sampleSmoothLandmassDist(brick.bx + 0.5f, brick.bz + 0.5f);
     if ((mask & (MASK_IN_BUFFER | MASK_IS_CORE | MASK_HAS_LAND)) == 0L && landDist >= LANDMASS_BUFFER_BLOCKS) {
-      b.exactShoreDist = 32.0f;
-      b.shoreDist = 32;
-      b.baseTidePhase = 32.0f * 0.78f;
-      b.seabedElevation = 0.0f;
-      b.basinSize = 256;
+      brick.exactShoreDist = 32.0f;
+      brick.shoreDist = 32;
+      brick.baseTidePhase = 32.0f * 0.78f;
+      brick.seabedElevation = 0.0f;
+      brick.basinSize = 256;
       return true;
     }
 
-    b.exactShoreDist = landDist;
-    b.shoreDist = (byte) Mth.clamp(Math.round(landDist), 0, 64);
-    b.baseTidePhase = landDist * 0.78f;
-    b.seabedElevation = Math.max(0.0f, 6.0f - b.waterDepth);
-    b.basinSize = 256;
+    brick.exactShoreDist = landDist;
+    brick.shoreDist = (byte) Mth.clamp(Math.round(landDist), 0, 64);
+    brick.baseTidePhase = landDist * 0.78f;
+    brick.seabedElevation = Math.max(0.0f, 6.0f - brick.waterDepth);
+    brick.basinSize = 256;
     return false;
   }
-
 
   private static boolean debugShowMarkers = false;
 
@@ -988,32 +1029,32 @@ public final class OceanWaveMarkerField {
     float fCamX = (float) camX;
     float fCamZ = (float) camZ;
 
-    for (OceanMarker m : MARKERS.values()) {
-      float dx = (m.x + 0.5f) - fCamX;
-      float dz = (m.z + 0.5f) - fCamZ;
+    for (OceanMarker marker : MARKERS.values()) {
+      float dx = (marker.x + 0.5f) - fCamX;
+      float dz = (marker.z + 0.5f) - fCamZ;
       if ((dx * dx + dz * dz) > 900.0f * 900.0f) continue;
 
-      int col = m.isDynamic()
+      int color = marker.isDynamic()
         ? 0xE6FF55FF
-        : (m.isValidOceanMarker() ? 0xE6FFE622 : (m.getResolvedSourceMarkerId() != -1 ? 0xE6FF8822 : 0xE6FF3333));
+        : (marker.isValidOceanMarker() ? 0xE6FFE622 : (marker.getResolvedSourceMarkerId() != -1 ? 0xE6FF8822 : 0xE6FF3333));
 
-      float halfW = 0.65f;
-      float x0 = dx - halfW, x1 = dx + halfW;
-      float z0 = dz - halfW, z1 = dz + halfW;
+      float halfWidth = 0.65f;
+      float x0 = dx - halfWidth, x1 = dx + halfWidth;
+      float z0 = dz - halfWidth, z1 = dz + halfWidth;
       float y0 = seaY - 2.0f;
       float y1 = seaY + 96.0f;
 
       com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.renderColorVoxelQuad(
-        vc, mat, x1, y1, z1, x1, y1, z0, x1, y0, z0, x1, y0, z1, col
+        vc, mat, x1, y1, z1, x1, y1, z0, x1, y0, z0, x1, y0, z1, color
       );
       com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.renderColorVoxelQuad(
-        vc, mat, x0, y1, z0, x0, y1, z1, x0, y0, z1, x0, y0, z0, col
+        vc, mat, x0, y1, z0, x0, y1, z1, x0, y0, z1, x0, y0, z0, color
       );
       com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.renderColorVoxelQuad(
-        vc, mat, x0, y1, z1, x1, y1, z1, x1, y0, z1, x0, y0, z1, col
+        vc, mat, x0, y1, z1, x1, y1, z1, x1, y0, z1, x0, y0, z1, color
       );
       com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.renderColorVoxelQuad(
-        vc, mat, x1, y1, z0, x0, y1, z0, x0, y0, z0, x1, y0, z0, col
+        vc, mat, x1, y1, z0, x0, y1, z0, x0, y0, z0, x1, y0, z0, color
       );
     }
 
@@ -1021,31 +1062,29 @@ public final class OceanWaveMarkerField {
     int centerCz = Mth.floor(camZ) >> 4;
     for (int dz = -10; 10 >= dz; dz++) {
       for (int dx = -10; 10 >= dx; dx++) {
-        int cx = centerCx + dx;
-        int cz = centerCz + dz;
-        long mask = LOCKED_CHUNK_MASKS.get(packChunk(cx, cz));
+        int chunkX = centerCx + dx;
+        int chunkZ = centerCz + dz;
+        long mask = LOCKED_CHUNK_MASKS.get(packChunk(chunkX, chunkZ));
         if ((mask & MASK_VALID) == 0L) continue;
-        float bx = (cx << 4) + 8.0f - fCamX;
-        float bz = (cz << 4) + 8.0f - fCamZ;
+        float bx = (chunkX << 4) + 8.0f - fCamX;
+        float bz = (chunkZ << 4) + 8.0f - fCamZ;
         float y = seaY + 0.35f;
         boolean isCore = (mask & MASK_IS_CORE) != 0L;
         boolean inBuffer = (mask & MASK_IN_BUFFER) != 0L;
-        int rayCol = isCore ? 0xCCFF3333 : (inBuffer ? 0xCCFF9911 : 0xCC33EEFF);
+        int rayColor = isCore ? 0xCCFF3333 : (inBuffer ? 0xCCFF9911 : 0xCC33EEFF);
         float dirX = unpackDirX(mask);
         float dirZ = unpackDirZ(mask);
-        float len = 6.5f;
-        float ex = bx + dirX * len;
-        float ez = bz + dirZ * len;
-        float px = -dirZ * 0.25f;
-        float pz = dirX * 0.25f;
+        float rayLen = 6.5f;
+        float ex = bx + dirX * rayLen;
+        float ez = bz + dirZ * rayLen;
+        float perpX = -dirZ * 0.25f;
+        float perpZ = dirX * 0.25f;
         com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine.renderColorVoxelQuad(
-          vc, mat, ex + px, y, ez + pz, bx + px, y, bz + pz, bx - px, y, bz - pz, ex - px, y, ez - pz, rayCol
+          vc, mat, ex + perpX, y, ez + perpZ, bx + perpX, y, bz + perpZ, bx - perpX, y, bz - perpZ, ex - perpX, y, ez - perpZ, rayColor
         );
       }
     }
   }
-
-
   private static boolean pregenActive = false;
   private static volatile boolean pregenBatchInFlight = false;
   private static int pregenCenterCx = 0, pregenCenterCz = 0, pregenOriginY = 63, pregenRadius = 0;
@@ -1066,7 +1105,17 @@ public final class OceanWaveMarkerField {
   public static int startPregeneration(ClientLevel level, int originXBlock, int originYBlock, int originZBlock, int radiusChunks) {
     if (level == null) return 0;
     if (!hasOrigin || MARKERS.isEmpty()) initializeOriginAndInitialGrid(level);
-    populateGridInRadius(level, originXBlock, originZBlock, (radiusChunks + 2) * 16 + MARKER_SPACING);
+    int radiusBlocks = (radiusChunks + 2) * 16 + MARKER_SPACING;
+    populateGridInRadius(level, originXBlock, originZBlock, radiusBlocks);
+
+    long maxRangeSq = (long) radiusBlocks * (long) radiusBlocks;
+    for (OceanMarker marker : MARKERS.values()) {
+      long dx = (long) marker.x - originXBlock;
+      long dz = (long) marker.z - originZBlock;
+      if ((dx * dx + dz * dz) <= maxRangeSq && !marker.isRegistered() && !MARKER_REG_QUEUE.contains(marker)) {
+        MARKER_REG_QUEUE.addLast(marker);
+      }
+    }
 
     pregenCenterCx = originXBlock >> 4;
     pregenCenterCz = originZBlock >> 4;
@@ -1106,8 +1155,8 @@ public final class OceanWaveMarkerField {
     long[] batchCoords = new long[batchCap];
     int batchCount = 0;
     while (batchCap != batchCount && pregenTotal > pregenProcessed) {
-      int cx = pregenCenterCx + pregenSpiralX;
-      int cz = pregenCenterCz + pregenSpiralZ;
+      int chunkX = pregenCenterCx + pregenSpiralX;
+      int chunkZ = pregenCenterCz + pregenSpiralZ;
       pregenSpiralX += pregenStepDx;
       pregenSpiralZ += pregenStepDz;
       if (++pregenSegmentPassed == pregenSegmentLen) {
@@ -1118,7 +1167,7 @@ public final class OceanWaveMarkerField {
         if (pregenStepDz == 0) pregenSegmentLen++;
       }
       pregenProcessed++;
-      long key = packChunk(cx, cz);
+      long key = packChunk(chunkX, chunkZ);
       if ((LOCKED_CHUNK_MASKS.get(key) & MASK_VALID) == 0L) batchCoords[batchCount++] = key;
     }
 
@@ -1132,19 +1181,19 @@ public final class OceanWaveMarkerField {
     final long[] coords = batchCoords;
     var server = Minecraft.getInstance().getSingleplayerServer();
     if (server != null) {
-      var serverLevel = server.getLevel(level.dimension());
+      ServerLevel serverLevel = server.getLevel(level.dimension());
       if (serverLevel != null) {
         pregenBatchInFlight = true;
         server.execute(() -> {
           try {
             long deadline = System.nanoTime() + 10_000_000L;
-            for (int i = 0; count != i; i++) {
-              long key = coords[i];
+            for (int idx = 0; count != idx; idx++) {
+              long key = coords[idx];
               scanAndLockChunk(serverLevel, serverLevel.getChunk((int) (key >> 32), (int) key));
-              if (i > 0 && System.nanoTime() > deadline) {
-                for (int rem = i + 1; count != rem; rem++) {
-                  long rKey = coords[rem];
-                  registerAndResolveFromCoords(serverLevel, (int) (rKey >> 32), (int) rKey, false);
+              if (idx > 0 && System.nanoTime() > deadline) {
+                for (int rem = idx + 1; count != rem; rem++) {
+                  long remKey = coords[rem];
+                  registerAndResolveFromCoords(serverLevel, (int) (remKey >> 32), (int) remKey, false);
                 }
                 break;
               }
@@ -1155,12 +1204,12 @@ public final class OceanWaveMarkerField {
         });
       }
     } else {
-      for (int i = 0; count != i; i++) {
-        long key = coords[i];
-        int cx = (int) (key >> 32);
-        int cz = (int) key;
-        if (level.hasChunk(cx, cz)) scanAndLockChunk(level, level.getChunk(cx, cz));
-        else registerAndResolveFromCoords(level, cx, cz, false);
+      for (int idx = 0; count != idx; idx++) {
+        long key = coords[idx];
+        int chunkX = (int) (key >> 32);
+        int chunkZ = (int) key;
+        if (level.hasChunk(chunkX, chunkZ)) scanAndLockChunk(level, level.getChunk(chunkX, chunkZ));
+        else registerAndResolveFromCoords(level, chunkX, chunkZ, false);
       }
     }
 
@@ -1182,12 +1231,10 @@ public final class OceanWaveMarkerField {
       );
     }
   }
-
-
   public static long registerAndResolveChunk(ClientLevel level, LevelChunk chunk, boolean hasLandOrShallow) {
-    int cx = chunk.getPos().x;
-    int cz = chunk.getPos().z;
-    long key = packChunk(cx, cz);
+    int chunkX = chunk.getPos().x;
+    int chunkZ = chunk.getPos().z;
+    long key = packChunk(chunkX, chunkZ);
 
     long existing = LOCKED_CHUNK_MASKS.get(key);
     if ((existing & MASK_VALID) != 0L) {
@@ -1203,122 +1250,64 @@ public final class OceanWaveMarkerField {
       }
     }
 
-    long res = registerAndResolveFromCoords(level, cx, cz, hasLandOrShallow);
+    long res = registerAndResolveFromCoords(level, chunkX, chunkZ, hasLandOrShallow);
     if ((res & MASK_VALID) == 0L) {
       flowGraphDirty = true;
       if (!pregenActive && !flowSolveInFlight) {
-        long now = System.currentTimeMillis();
-        if ((now - lastFlowGraphSolveMs) > 120L) {
-          lastFlowGraphSolveMs = now;
+        long nowMs = System.currentTimeMillis();
+        if ((nowMs - lastFlowGraphSolveMs) > 120L) {
+          lastFlowGraphSolveMs = nowMs;
           flowGraphDirty = false;
-          scheduleAsyncFlowGraphSolve(level, cx, cz);
+          scheduleAsyncFlowGraphSolve(level, chunkX, chunkZ);
         }
       }
     }
     return res;
   }
 
-  private static boolean validateMarkerAndGenerateChunk(Level anyLevel, OceanMarker m) {
-    int cx = m.x >> 4;
-    int cz = m.z >> 4;
-    long centerKey = packChunk(cx, cz);
-
-    Level lookupLevel = anyLevel;
-    Minecraft mc = Minecraft.getInstance();
-    var server = mc.getSingleplayerServer();
-    if (server != null && anyLevel != null) {
-      var serverLevel = server.getLevel(anyLevel.dimension());
-      if (serverLevel != null) {
-        lookupLevel = serverLevel;
-        if (!SCANNED_CHUNKS.contains(centerKey)) {
-          LevelChunk genChunk = serverLevel.getChunk(cx, cz);
-          scanAndLockChunkInternal(serverLevel, genChunk, false);
-        }
-      }
-    } else if (anyLevel != null && !SCANNED_CHUNKS.contains(centerKey) && anyLevel.hasChunk(cx, cz)) {
-      scanAndLockChunkInternal(anyLevel, anyLevel.getChunk(cx, cz), false);
-    }
-
-    boolean valid = isMarkerInWater(lookupLevel, m);
-    m.setValidOceanMarker(valid);
-    m.setResolvedSourceMarkerId(valid ? m.id : -1);
-    return valid;
-  }
-
-  private static boolean validateMarkerNonBlocking(Level anyLevel, OceanMarker m) {
-    int cx = m.x >> 4;
-    int cz = m.z >> 4;
-    long centerKey = packChunk(cx, cz);
-
-    if (anyLevel != null && !SCANNED_CHUNKS.contains(centerKey) && anyLevel.hasChunk(cx, cz)) {
-      scanAndLockChunkInternal(anyLevel, anyLevel.getChunk(cx, cz), false);
-    }
-
-    boolean valid = isMarkerInWater(anyLevel, m);
-    m.setValidOceanMarker(valid);
-    m.setResolvedSourceMarkerId(valid ? m.id : -1);
-    return valid;
-  }
-
-  private static void validateMarkersInRadius(Level anyLevel, int centerX, int centerZ, int radiusBlocks) {
-    if (anyLevel == null || MARKERS.isEmpty()) return;
-    float maxRangeSq = (float) radiusBlocks * (float) radiusBlocks;
-    for (OceanMarker m : MARKERS.values()) {
-      float dx = m.x - centerX;
-      float dz = m.z - centerZ;
-      if ((dx * dx + dz * dz) <= maxRangeSq) {
-        validateMarkerNonBlocking(anyLevel, m);
-      }
-    }
-  }
-
-
   private static void scanAndLockChunk(Level anyLevel, LevelChunk chunk) {
     scanAndLockChunkInternal(anyLevel, chunk, true);
   }
 
   private static void scanAndLockChunkInternal(Level anyLevel, LevelChunk chunk, boolean triggerSolve) {
-    int cx = chunk.getPos().x;
-    int cz = chunk.getPos().z;
-    int baseX = cx << 4;
-    int baseZ = cz << 4;
+    int chunkX = chunk.getPos().x;
+    int chunkZ = chunk.getPos().z;
+    int baseX = chunkX << 4;
+    int baseZ = chunkZ << 4;
     int seaLevel = anyLevel.getSeaLevel();
     int minBuild = anyLevel.getMinBuildHeight() + 1;
     int dryLandBlocks = 0;
-
     BlockPos.MutableBlockPos probe = new BlockPos.MutableBlockPos();
 
-    for (int lz = 0; 16 != lz; lz++) {
-      int wz = baseZ + lz;
-      for (int lx = 0; 16 != lx; lx++) {
-        int wx = baseX + lx;
-        int topY = Math.max(seaLevel + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
+    for (int localZ = 0; 16 != localZ; localZ++) {
+      int worldZ = baseZ + localZ;
+      for (int localX = 0; 16 != localX; localX++) {
+        int worldX = baseX + localX;
+        int topY = Math.max(seaLevel + 4, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, localX, localZ));
         int minScanY = Math.max(minBuild, Math.min(seaLevel - 16, topY - 40));
         boolean foundWater = false;
 
-        for (int wy = topY; wy >= minScanY; wy--) {
-          probe.set(wx, wy, wz);
+        for (int worldY = topY; worldY >= minScanY; worldY--) {
+          probe.set(worldX, worldY, worldZ);
           var state = chunk.getBlockState(probe);
           if (state.isAir()) continue;
-          if (state.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) {
-            if (state.getFluidState().isSource()) {
-              foundWater = true;
-            }
+          if (state.getFluidState().is(FluidTags.WATER)) {
+            if (state.getFluidState().isSource()) foundWater = true;
             break;
           }
-          if (state.is(net.minecraft.tags.BlockTags.LEAVES) || state.is(net.minecraft.tags.BlockTags.LOGS)) continue;
+          if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS)) continue;
           break;
         }
 
         if (!foundWater) {
           dryLandBlocks++;
-          stampLandmassBlock(wx, wz);
+          stampLandmassBlock(worldX, worldZ);
         }
       }
     }
 
     boolean hasLand = dryLandBlocks >= 12;
-    long key = packChunk(cx, cz);
+    long key = packChunk(chunkX, chunkZ);
     boolean newlyScanned;
     synchronized (SCANNED_CHUNKS) {
       newlyScanned = SCANNED_CHUNKS.add(key);
@@ -1328,24 +1317,23 @@ public final class OceanWaveMarkerField {
         LANDMASS_CORE_CHUNKS.add(key);
       }
     }
-    registerAndResolveFromCoords(anyLevel, cx, cz, hasLand);
+    registerAndResolveFromCoords(anyLevel, chunkX, chunkZ, hasLand);
 
     if (newlyScanned && triggerSolve) {
       flowGraphDirty = true;
       if (!pregenActive && !flowSolveInFlight) {
-        long now = System.currentTimeMillis();
-        if ((now - lastFlowGraphSolveMs) > 250L) {
-          lastFlowGraphSolveMs = now;
+        long nowMs = System.currentTimeMillis();
+        if ((nowMs - lastFlowGraphSolveMs) > 250L) {
+          lastFlowGraphSolveMs = nowMs;
           flowGraphDirty = false;
-          scheduleAsyncFlowGraphSolve(anyLevel, cx, cz);
+          scheduleAsyncFlowGraphSolve(anyLevel, chunkX, chunkZ);
         }
       }
     }
   }
 
-
-  private static long registerAndResolveFromCoords(Level anyLevel, int cx, int cz, boolean hasLandOrShallow) {
-    long key = packChunk(cx, cz);
+  private static long registerAndResolveFromCoords(Level anyLevel, int chunkX, int chunkZ, boolean hasLandOrShallow) {
+    long key = packChunk(chunkX, chunkZ);
     long existing = LOCKED_CHUNK_MASKS.get(key);
     if ((existing & MASK_VALID) != 0L) {
       return existing;
@@ -1357,129 +1345,33 @@ public final class OceanWaveMarkerField {
     }
     if (MARKERS.isEmpty()) return 0L;
 
-    if (isStrictLandChunk(anyLevel, cx, cz)) {
+    if (isStrictLandChunk(anyLevel, chunkX, chunkZ)) {
       long landMask = packChunkMask(0, 0.7071f, 0.7071f, 0.0f, false, true, true, false);
       LOCKED_CHUNK_MASKS.put(key, landMask);
       dirty = true;
       return landMask;
     }
-
     return 0L;
   }
 
-  private static float computeDistanceToLandmassAnyLevel(Level anyLevel, int cx, int cz) {
-    if (LANDMASS_CORE_CHUNKS.contains(packChunk(cx, cz))) return 0.0f;
-    float minBlocks = 64.0f;
-    for (int dz = -2; 2 >= dz; dz++) {
-      for (int dx = -2; 2 >= dx; dx++) {
-        if (dx == 0 && dz == 0) continue;
-        int ncx = cx + dx;
-        int ncz = cz + dz;
-        long nKey = packChunk(ncx, ncz);
-        boolean isLand = LANDMASS_CORE_CHUNKS.contains(nKey);
-        if (!isLand && anyLevel != null && anyLevel.hasChunk(ncx, ncz)) {
-          var nc = anyLevel.getChunk(ncx, ncz);
-          if (nc.getHeight(Heightmap.Types.WORLD_SURFACE, 8, 8) >= anyLevel.getSeaLevel()) {
-            isLand = true;
-            LANDMASS_CORE_CHUNKS.add(nKey);
-          }
-        }
-        if (isLand) {
-          float dist = Mth.sqrt(dx * dx + dz * dz) * 16.0f - 8.0f;
-          if (minBlocks > dist) minBlocks = Math.max(0.0f, dist);
-        }
-      }
-    }
-    return minBlocks;
-  }
-
-  private static boolean isMarkerInWater(Level anyLevel, OceanMarker m) {
-    int gx = m.x >> 2;
-    int gz = m.z >> 2;
-    if (!LANDMASS_CELLS_4M.isEmpty()) {
-      for (int dz = -4; 4 >= dz; dz++) {
-        for (int dx = -4; 4 >= dx; dx++) {
-          if (LANDMASS_CELLS_4M.contains(packChunk(gx + dx, gz + dz))) {
-            return false;
-          }
-        }
-      }
-    }
-
-    int cx = m.x >> 4;
-    int cz = m.z >> 4;
-    for (int dz = -1; 1 >= dz; dz++) {
-      for (int dx = -1; 1 >= dx; dx++) {
-        if (isStrictLandChunk(anyLevel, cx + dx, cz + dz)) {
-          return false;
-        }
-      }
-    }
-
-    if (anyLevel != null && anyLevel.hasChunk(cx, cz)) {
-      var chunk = anyLevel.getChunk(cx, cz);
-      int seaY = anyLevel.getSeaLevel();
-      BlockPos waterPos = new BlockPos(m.x, seaY - 1, m.z);
-      BlockPos abovePos = new BlockPos(m.x, seaY, m.z);
-      var biome = anyLevel.getBiome(waterPos);
-      if (!biome.is(net.minecraft.tags.BiomeTags.IS_OCEAN)) {
-        return false;
-      }
-      boolean hasWater = chunk.getBlockState(waterPos).getFluidState().is(net.minecraft.tags.FluidTags.WATER);
-      boolean dryAbove = !chunk.getBlockState(abovePos).isAir()
-        && !chunk.getBlockState(abovePos).getFluidState().is(net.minecraft.tags.FluidTags.WATER);
-      return hasWater && !dryAbove;
-    }
-
-    return SCANNED_CHUNKS.contains(packChunk(cx, cz)) && !LANDMASS_CORE_CHUNKS.contains(packChunk(cx, cz));
-  }
-
-  private static boolean isMarkerInWaterSnapshot(
-    OceanMarker m, LongOpenHashSet scannedChunks, LongOpenHashSet landChunks, LongOpenHashSet land4m
-  ) {
-    if (!m.isValidOceanMarker()) return false;
-    int cx = m.x >> 4;
-    int cz = m.z >> 4;
-    long centerKey = packChunk(cx, cz);
-    if (!scannedChunks.contains(centerKey) || landChunks.contains(centerKey)) return false;
-
-    for (int dz = -1; 1 >= dz; dz++) {
-      for (int dx = -1; 1 >= dx; dx++) {
-        if (isStrictLandSnapshot(cx + dx, cz + dz, landChunks, land4m)) return false;
-      }
-    }
-
-    int gx = m.x >> 2;
-    int gz = m.z >> 2;
-    if (!land4m.isEmpty()) {
-      for (int dz = -4; 4 >= dz; dz++) {
-        for (int dx = -4; 4 >= dx; dx++) {
-          if (land4m.contains(packChunk(gx + dx, gz + dz))) return false;
-        }
-      }
-    }
-    return true;
-  }
-
-
-  private static boolean isStrictLandChunk(Level anyLevel, int cx, int cz) {
-    long key = packChunk(cx, cz);
+  private static boolean isStrictLandChunk(Level anyLevel, int chunkX, int chunkZ) {
+    long key = packChunk(chunkX, chunkZ);
     if (LANDMASS_CORE_CHUNKS.contains(key)) {
       if (!LANDMASS_CELLS_4M.isEmpty()) {
-        int gx0 = cx << 2;
-        int gz0 = cz << 2;
+        int cellX0 = chunkX << 2;
+        int cellZ0 = chunkZ << 2;
         int landCells = 0;
         for (int dz = 0; 4 != dz; dz++) {
           for (int dx = 0; 4 != dx; dx++) {
-            if (LANDMASS_CELLS_4M.contains(packChunk(gx0 + dx, gz0 + dz))) landCells++;
+            if (LANDMASS_CELLS_4M.contains(packChunk(cellX0 + dx, cellZ0 + dz))) landCells++;
           }
         }
         return landCells >= 13;
       }
       return true;
     }
-    if (anyLevel != null && anyLevel.hasChunk(cx, cz)) {
-      var chunk = anyLevel.getChunk(cx, cz);
+    if (anyLevel != null && anyLevel.hasChunk(chunkX, chunkZ)) {
+      var chunk = anyLevel.getChunk(chunkX, chunkZ);
       if (chunk.getHeight(Heightmap.Types.WORLD_SURFACE, 8, 8) >= anyLevel.getSeaLevel()) {
         LANDMASS_CORE_CHUNKS.add(key);
         return true;
@@ -1488,91 +1380,66 @@ public final class OceanWaveMarkerField {
     return false;
   }
 
-  private static void preScanLoadedMarkerChunksOnMainThread(Level level, OceanMarker[] markers, int centerCx, int centerCz) {
-    if (level == null) return;
-    int centerX = (centerCx << 4) + 8;
-    int centerZ = (centerCz << 4) + 8;
-    populateGridInRadius(level, centerX, centerZ, 1200);
-    float maxMarkerRangeSq = 1200.0f * 1200.0f;
-    for (OceanMarker m : MARKERS.values()) {
-      float mdx = m.x - centerX;
-      float mdz = m.z - centerZ;
-      if ((mdx * mdx + mdz * mdz) > maxMarkerRangeSq) continue;
-      validateMarkerNonBlocking(level, m);
-    }
+  public static void resolveMarkerFlowGraph(Level anyLevel) {
+    Minecraft mc = Minecraft.getInstance();
+    if (MARKERS.isEmpty()) return;
+    int centerCx = (mc.player != null) ? mc.player.chunkPosition().x : (originX >> 4);
+    int centerCz = (mc.player != null) ? mc.player.chunkPosition().z : (originZ >> 4);
+    scheduleAsyncFlowGraphSolve(anyLevel != null ? anyLevel : mc.level, centerCx, centerCz);
   }
 
   private static void scheduleAsyncFlowGraphSolve(Level level, int centerCx, int centerCz) {
     if (level == null || flowSolveInFlight) return;
+    if (!MARKER_REG_QUEUE.isEmpty() || markerRegInFlight) {
+      flowGraphDirty = true;
+      return;
+    }
+
     flowSolveInFlight = true;
     final int seaLevel = level.getSeaLevel();
     final var dim = level.dimension();
-    preScanLoadedMarkerChunksOnMainThread(level, null, centerCx, centerCz);
+    int centerX = (centerCx << 4) + 8;
+    int centerZ = (centerCz << 4) + 8;
+    populateGridInRadius(level, centerX, centerZ, 1200);
+
     final OceanMarker[] markerSnapshot = MARKERS.values().toArray(new OceanMarker[0]);
     final LongOpenHashSet scannedSnapshot;
     final LongOpenHashSet landChunksSnapshot;
     final LongOpenHashSet land4mSnapshot;
     final Long2LongOpenHashMap lockedSnapshot;
     final Long2LongOpenHashMap flowSnapshot;
-    synchronized (SCANNED_CHUNKS) {
-      scannedSnapshot = new LongOpenHashSet(SCANNED_CHUNKS);
-    }
-    synchronized (LANDMASS_CORE_CHUNKS) {
-      landChunksSnapshot = new LongOpenHashSet(LANDMASS_CORE_CHUNKS);
-    }
-    synchronized (LANDMASS_CELLS_4M) {
-      land4mSnapshot = new LongOpenHashSet(LANDMASS_CELLS_4M);
-    }
+    synchronized (SCANNED_CHUNKS) { scannedSnapshot = new LongOpenHashSet(SCANNED_CHUNKS); }
+    synchronized (LANDMASS_CORE_CHUNKS) { landChunksSnapshot = new LongOpenHashSet(LANDMASS_CORE_CHUNKS); }
+    synchronized (LANDMASS_CELLS_4M) { land4mSnapshot = new LongOpenHashSet(LANDMASS_CELLS_4M); }
     lockedSnapshot = new Long2LongOpenHashMap(LOCKED_CHUNK_MASKS);
     flowSnapshot = new Long2LongOpenHashMap(CHUNK_FLOW_PACKED);
     flowSnapshot.defaultReturnValue(0L);
 
-    var server = Minecraft.getInstance().getSingleplayerServer();
-    var serverLevel = (server != null) ? server.getLevel(dim) : null;
+    boolean hasRegisteredValidNear = false;
+    float nearRadiusSq = 900.0f * 900.0f;
+    for (OceanMarker marker : markerSnapshot) {
+      if (!marker.isRegistered() || !marker.isValidOceanMarker()) continue;
+      float dx = marker.x - centerX;
+      float dz = marker.z - centerZ;
+      if (nearRadiusSq >= (dx * dx + dz * dz)) {
+        hasRegisteredValidNear = true;
+        break;
+      }
+    }
 
-    if (serverLevel != null) {
+    var server = Minecraft.getInstance().getSingleplayerServer();
+    ServerLevel serverLevel = (server != null) ? server.getLevel(dim) : null;
+
+    if (!hasRegisteredValidNear && serverLevel != null) {
       server.execute(() -> {
         try {
-          int checked = 0;
-          for (OceanMarker m : markerSnapshot) {
-            int cx = m.x >> 4;
-            int cz = m.z >> 4;
-            long k = packChunk(cx, cz);
-            if (!scannedSnapshot.contains(k) && checked < 6) {
-              checked++;
-              LevelChunk sc = serverLevel.getChunk(cx, cz);
-              int baseX = cx << 4;
-              int baseZ = cz << 4;
-              int dryLand = 0;
-              BlockPos.MutableBlockPos p = new BlockPos.MutableBlockPos();
-              for (int lz = 0; 16 != lz; lz += 2) {
-                for (int lx = 0; 16 != lx; lx += 2) {
-                  int topY = Math.max(seaLevel + 4, sc.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
-                  boolean water = false;
-                  for (int wy = topY; wy >= seaLevel - 8; wy--) {
-                    p.set(baseX + lx, wy, baseZ + lz);
-                    var st = sc.getBlockState(p);
-                    if (st.isAir()) continue;
-                    if (st.getFluidState().is(net.minecraft.tags.FluidTags.WATER)) { water = true; break; }
-                    if (st.is(net.minecraft.tags.BlockTags.LEAVES) || st.is(net.minecraft.tags.BlockTags.LOGS)) continue;
-                    break;
-                  }
-                  if (!water) dryLand++;
-                }
-              }
-              scannedSnapshot.add(k);
-              boolean isOceanBiome = serverLevel.getBiome(new BlockPos(m.x, seaLevel - 1, m.z)).is(net.minecraft.tags.BiomeTags.IS_OCEAN);
-              boolean isValid = dryLand < 4 && isOceanBiome;
-              if (!isValid) landChunksSnapshot.add(k);
-              m.setValidOceanMarker(isValid);
-            }
-          }
+          seekValidMarkerAlongWaterFlow(serverLevel, markerSnapshot, scannedSnapshot, landChunksSnapshot, centerCx, centerCz, seaLevel);
         } finally {
           FLOW_SOLVER_EXEC.execute(() -> {
             try {
               solveLocalFlowGraphAsync(
                 markerSnapshot, scannedSnapshot, landChunksSnapshot, land4mSnapshot,
-                lockedSnapshot, flowSnapshot, centerCx, centerCz, seaLevel
+                lockedSnapshot, flowSnapshot, centerCx, centerCz
               );
             } finally {
               flowSolveInFlight = false;
@@ -1585,7 +1452,7 @@ public final class OceanWaveMarkerField {
         try {
           solveLocalFlowGraphAsync(
             markerSnapshot, scannedSnapshot, landChunksSnapshot, land4mSnapshot,
-            lockedSnapshot, flowSnapshot, centerCx, centerCz, seaLevel
+            lockedSnapshot, flowSnapshot, centerCx, centerCz
           );
         } finally {
           flowSolveInFlight = false;
@@ -1594,16 +1461,63 @@ public final class OceanWaveMarkerField {
     }
   }
 
+  private static void seekValidMarkerAlongWaterFlow(
+    ServerLevel serverLevel, OceanMarker[] markers,
+    LongOpenHashSet scannedSnapshot, LongOpenHashSet landChunksSnapshot,
+    int centerCx, int centerCz, int seaLevel
+  ) {
+    int centerX = (centerCx << 4) + 8;
+    int centerZ = (centerCz << 4) + 8;
+    float seekRadiusSq = 1200.0f * 1200.0f;
+
+    ArrayList<OceanMarker> candidates = new ArrayList<>(32);
+    for (OceanMarker marker : markers) {
+      if (marker.isRegistered()) continue;
+      float dx = marker.x - centerX;
+      float dz = marker.z - centerZ;
+      if (seekRadiusSq >= (dx * dx + dz * dz)) {
+        candidates.add(marker);
+      }
+    }
+    if (candidates.isEmpty()) return;
+
+    candidates.sort((first, second) -> {
+      long d1 = ((long) first.x - centerX) * ((long) first.x - centerX) + ((long) first.z - centerZ) * ((long) first.z - centerZ);
+      long d2 = ((long) second.x - centerX) * ((long) second.x - centerX) + ((long) second.z - centerZ) * ((long) second.z - centerZ);
+      return Long.compare(d1, d2);
+    });
+
+    int soughtCount = 0;
+    for (OceanMarker target : candidates) {
+      if (soughtCount >= 6) break;
+      soughtCount++;
+      int chunkX = target.x >> 4;
+      int chunkZ = target.z >> 4;
+      long chunkKey = packChunk(chunkX, chunkZ);
+      serverLevel.setChunkForced(chunkX, chunkZ, true);
+      try {
+        var chunkAccess = serverLevel.getChunkSource().getChunk(chunkX, chunkZ, ChunkStatus.FULL, true);
+        if (chunkAccess instanceof LevelChunk fullChunk) {
+          boolean valid = registerSingleMarkerFromServerChunk(serverLevel, fullChunk, target);
+          scannedSnapshot.add(chunkKey);
+          if (!valid) landChunksSnapshot.add(chunkKey);
+          dirty = true;
+          if (valid) break;
+        }
+      } finally {
+        serverLevel.setChunkForced(chunkX, chunkZ, false);
+      }
+    }
+  }
+
   private static void solveLocalFlowGraphAsync(
     OceanMarker[] markers, LongOpenHashSet scannedChunks, LongOpenHashSet landChunks, LongOpenHashSet land4m,
     Long2LongOpenHashMap existingLocked, Long2LongOpenHashMap existingFlow,
-    int centerCx, int centerCz, int seaLevel
+    int centerCx, int centerCz
   ) {
     int maxChunkRadius = 75;
-    int minCx = centerCx - maxChunkRadius;
-    int maxCx = centerCx + maxChunkRadius;
-    int minCz = centerCz - maxChunkRadius;
-    int maxCz = centerCz + maxChunkRadius;
+    int minCx = centerCx - maxChunkRadius, maxCx = centerCx + maxChunkRadius;
+    int minCz = centerCz - maxChunkRadius, maxCz = centerCz + maxChunkRadius;
 
     Long2FloatOpenHashMap dist1 = new Long2FloatOpenHashMap(4096);
     dist1.defaultReturnValue(Float.POSITIVE_INFINITY);
@@ -1612,118 +1526,110 @@ public final class OceanWaveMarkerField {
     Long2IntOpenHashMap src1 = new Long2IntOpenHashMap(4096);
     Long2IntOpenHashMap src2 = new Long2IntOpenHashMap(4096);
 
-    PriorityQueue<long[]> pq = new PriorityQueue<>(
-      Comparator.comparingDouble(a -> Float.intBitsToFloat((int) a[1]))
+    PriorityQueue<long[]> openQueue = new PriorityQueue<>(
+      Comparator.comparingDouble(node -> Float.intBitsToFloat((int) node[1]))
     );
+
+    IntOpenHashSet validMarkerIds = new IntOpenHashSet(markers.length);
+    for (OceanMarker marker : markers) {
+      if (marker.isRegistered() && marker.isValidOceanMarker()) {
+        marker.setResolvedSourceMarkerId(marker.id);
+        validMarkerIds.add(marker.id);
+      } else {
+        marker.setResolvedSourceMarkerId(-1);
+      }
+    }
+    if (validMarkerIds.isEmpty()) return;
 
     float maxMarkerRangeSq = 1200.0f * 1200.0f;
     float playerX = (centerCx << 4) + 8.0f;
     float playerZ = (centerCz << 4) + 8.0f;
-    boolean hasAnyValidOceanSource = false;
 
     for (var entry : existingLocked.long2LongEntrySet()) {
       long key = entry.getLongKey();
       long mask = entry.getLongValue();
       if ((mask & MASK_VALID) == 0L || (mask & MASK_OCEAN_REACHABLE) == 0L || (mask & MASK_IS_CORE) != 0L) continue;
-      int cx = (int) (key >> 32);
-      int cz = (int) key;
-      if (minCx > cx || cx > maxCx || minCz > cz || cz > maxCz) continue;
-      float d = unpackFlowD1(existingFlow.get(key));
-      if (0.0f > d) d = unpackDist(mask);
-      int sid = unpackMarkerId(mask);
-      dist1.put(key, d);
-      src1.put(key, sid);
-      pq.add(new long[] { key, Float.floatToRawIntBits(d), sid });
-      hasAnyValidOceanSource = true;
+      int sourceId = unpackMarkerId(mask);
+      if (!validMarkerIds.contains(sourceId)) continue;
+      int chunkX = (int) (key >> 32), chunkZ = (int) key;
+      if (minCx > chunkX || chunkX > maxCx || minCz > chunkZ || chunkZ > maxCz) continue;
+      float travelDist = unpackFlowD1(existingFlow.get(key));
+      if (0.0f > travelDist) travelDist = unpackDist(mask);
+      dist1.put(key, travelDist);
+      src1.put(key, sourceId);
+      openQueue.add(new long[] { key, Float.floatToRawIntBits(travelDist), sourceId });
     }
 
-    for (OceanMarker m : markers) {
-      float mdx = m.x - playerX;
-      float mdz = m.z - playerZ;
-      if ((mdx * mdx + mdz * mdz) > maxMarkerRangeSq) continue;
+    for (OceanMarker marker : markers) {
+      if (!validMarkerIds.contains(marker.id)) continue;
+      float dx = marker.x - playerX, dz = marker.z - playerZ;
+      if ((dx * dx + dz * dz) > maxMarkerRangeSq) continue;
 
-      boolean valid = isMarkerInWaterSnapshot(m, scannedChunks, landChunks, land4m);
-      m.setValidOceanMarker(valid);
-      if (!valid) {
-        m.setResolvedSourceMarkerId(-1);
-        continue;
-      }
-      m.setResolvedSourceMarkerId(m.id);
-      hasAnyValidOceanSource = true;
-
-      int mcx = m.x >> 4;
-      int mcz = m.z >> 4;
-      for (int dz = -2; 2 >= dz; dz++) {
-        for (int dx = -2; 2 >= dx; dx++) {
-          int scx = mcx + dx;
-          int scz = mcz + dz;
-          if (minCx > scx || scx > maxCx || minCz > scz || scz > maxCz) continue;
-          if (isStrictLandSnapshot(scx, scz, landChunks, land4m)) continue;
-          long sKey = packChunk(scx, scz);
-          float rx = ((scx << 4) + 8.0f) - m.x;
-          float rz = ((scz << 4) + 8.0f) - m.z;
-          float rLen = Mth.sqrt(rx * rx + rz * rz);
-          if (dist1.get(sKey) > rLen) {
-            dist1.put(sKey, rLen);
-            src1.put(sKey, m.id);
-            pq.add(new long[] { sKey, Float.floatToRawIntBits(rLen), m.id });
+      int mcx = marker.x >> 4, mcz = marker.z >> 4;
+      for (int offZ = -2; 2 >= offZ; offZ++) {
+        for (int offX = -2; 2 >= offX; offX++) {
+          int seedCx = mcx + offX, seedCz = mcz + offZ;
+          if (minCx > seedCx || seedCx > maxCx || minCz > seedCz || seedCz > maxCz) continue;
+          if (isStrictLandSnapshot(seedCx, seedCz, landChunks, land4m)) continue;
+          long seedKey = packChunk(seedCx, seedCz);
+          float rx = ((seedCx << 4) + 8.0f) - marker.x;
+          float rz = ((seedCz << 4) + 8.0f) - marker.z;
+          float radialLen = Mth.sqrt(rx * rx + rz * rz);
+          if (dist1.get(seedKey) > radialLen) {
+            dist1.put(seedKey, radialLen);
+            src1.put(seedKey, marker.id);
+            openQueue.add(new long[] { seedKey, Float.floatToRawIntBits(radialLen), marker.id });
           }
         }
       }
     }
-
-    int[] ox = { -1, 1, 0, 0, -1, -1, 1, 1 };
-    int[] oz = { 0, 0, -1, 1, -1, 1, -1, 1 };
+        int[] stepX = { -1, 1, 0, 0, -1, -1, 1, 1 };
+    int[] stepZ = { 0, 0, -1, 1, -1, 1, -1, 1 };
     float[] stepCost = { 16.0f, 16.0f, 16.0f, 16.0f, 22.627417f, 22.627417f, 22.627417f, 22.627417f };
 
-    while (!pq.isEmpty()) {
-      long[] node = pq.poll();
+    while (!openQueue.isEmpty()) {
+      long[] node = openQueue.poll();
       long key = node[0];
-      float d = Float.intBitsToFloat((int) node[1]);
+      float currentDist = Float.intBitsToFloat((int) node[1]);
       int waveSrc = (int) node[2];
-      if (d > dist2.get(key) + 1.0f) continue;
+      if (currentDist > dist2.get(key) + 1.0f) continue;
 
-      int cx = (int) (key >> 32);
-      int cz = (int) key;
+      int chunkX = (int) (key >> 32), chunkZ = (int) key;
+      for (int dir = 0; 8 != dir; dir++) {
+        int nextCx = chunkX + stepX[dir], nextCz = chunkZ + stepZ[dir];
+        if (minCx > nextCx || nextCx > maxCx || minCz > nextCz || nextCz > maxCz) continue;
+        if (dir >= 4 && (isStrictLandSnapshot(chunkX + stepX[dir], chunkZ, landChunks, land4m) || isStrictLandSnapshot(chunkX, chunkZ + stepZ[dir], landChunks, land4m))) continue;
+        if (isStrictLandSnapshot(nextCx, nextCz, landChunks, land4m)) continue;
 
-      for (int i = 0; 8 != i; i++) {
-        int ncx = cx + ox[i];
-        int ncz = cz + oz[i];
-        if (minCx > ncx || ncx > maxCx || minCz > ncz || ncz > maxCz) continue;
-        if (i >= 4 && (isStrictLandSnapshot(cx + ox[i], cz, landChunks, land4m) || isStrictLandSnapshot(cx, cz + oz[i], landChunks, land4m))) continue;
-        if (isStrictLandSnapshot(ncx, ncz, landChunks, land4m)) continue;
+        long neighborKey = packChunk(nextCx, nextCz);
+        float candidateDist = currentDist + stepCost[dir];
+        int prevSrc1 = src1.get(neighborKey), prevSrc2 = src2.get(neighborKey);
+        float prevDist1 = dist1.get(neighborKey), prevDist2 = dist2.get(neighborKey);
 
-        long nKey = packChunk(ncx, ncz);
-        float nd = d + stepCost[i];
-        int nSrc1 = src1.get(nKey);
-        int nSrc2 = src2.get(nKey);
-        float nd1 = dist1.get(nKey);
-        float nd2 = dist2.get(nKey);
-
-        if (waveSrc == nSrc1) {
-          if (nd1 > nd + 0.5f) {
-            dist1.put(nKey, nd);
-            pq.add(new long[] { nKey, Float.floatToRawIntBits(nd), waveSrc });
+        if (waveSrc == prevSrc1) {
+          if (prevDist1 > candidateDist + 0.5f) {
+            dist1.put(neighborKey, candidateDist);
+            openQueue.add(new long[] { neighborKey, Float.floatToRawIntBits(candidateDist), waveSrc });
           }
-        } else if (nd1 > nd + 0.5f) {
-          if (nSrc1 != 0) { dist2.put(nKey, nd1); src2.put(nKey, nSrc1); }
-          dist1.put(nKey, nd);
-          src1.put(nKey, waveSrc);
-          pq.add(new long[] { nKey, Float.floatToRawIntBits(nd), waveSrc });
-        } else if (waveSrc == nSrc2) {
-          if (nd2 > nd + 0.5f) { dist2.put(nKey, nd); pq.add(new long[] { nKey, Float.floatToRawIntBits(nd), waveSrc }); }
-        } else if (nd2 > nd + 0.5f && (nd1 + 120.0f) > nd) {
-          dist2.put(nKey, nd);
-          src2.put(nKey, waveSrc);
-          pq.add(new long[] { nKey, Float.floatToRawIntBits(nd), waveSrc });
+        } else if (prevDist1 > candidateDist + 0.5f) {
+          if (prevSrc1 != 0) { dist2.put(neighborKey, prevDist1); src2.put(neighborKey, prevSrc1); }
+          dist1.put(neighborKey, candidateDist);
+          src1.put(neighborKey, waveSrc);
+          openQueue.add(new long[] { neighborKey, Float.floatToRawIntBits(candidateDist), waveSrc });
+        } else if (waveSrc == prevSrc2) {
+          if (prevDist2 > candidateDist + 0.5f) {
+            dist2.put(neighborKey, candidateDist);
+            openQueue.add(new long[] { neighborKey, Float.floatToRawIntBits(candidateDist), waveSrc });
+          }
+        } else if (prevDist2 > candidateDist + 0.5f && (prevDist1 + 120.0f) > candidateDist) {
+          dist2.put(neighborKey, candidateDist);
+          src2.put(neighborKey, waveSrc);
+          openQueue.add(new long[] { neighborKey, Float.floatToRawIntBits(candidateDist), waveSrc });
         }
       }
     }
 
-    applySolvedFlowResults(
-      dist1, dist2, src1, scannedChunks, landChunks, land4m,
-      existingLocked, existingFlow, minCx, maxCx, minCz, maxCz, hasAnyValidOceanSource
-    );
+    applySolvedFlowResults(dist1, dist2, src1, scannedChunks, landChunks, land4m, existingLocked, existingFlow, minCx, maxCx, minCz, maxCz);
   }
 
 
@@ -1731,71 +1637,74 @@ public final class OceanWaveMarkerField {
     Long2FloatOpenHashMap dist1, Long2FloatOpenHashMap dist2, Long2IntOpenHashMap src1,
     LongOpenHashSet scannedChunks, LongOpenHashSet landChunks, LongOpenHashSet land4m,
     Long2LongOpenHashMap existingLocked, Long2LongOpenHashMap existingFlow,
-    int minCx, int maxCx, int minCz, int maxCz, boolean hasAnyValidOceanSource
+    int minCx, int maxCx, int minCz, int maxCz
   ) {
     Long2LongOpenHashMap newFlows = new Long2LongOpenHashMap();
     Long2LongOpenHashMap newLocks = new Long2LongOpenHashMap();
 
     for (var entry : dist1.long2FloatEntrySet()) {
-      long cKey = entry.getLongKey();
-      float dA = entry.getFloatValue();
-      long prevMask = existingLocked.get(cKey);
-      float prevDist = unpackFlowD1(existingFlow.get(cKey));
-      if ((prevMask & MASK_VALID) != 0L && (prevMask & MASK_OCEAN_REACHABLE) != 0L && prevDist >= 0.0f && dA >= prevDist - 1.0f) {
-        continue;
+      long chunkKey = entry.getLongKey();
+      float distA = entry.getFloatValue();
+      long prevMask = existingLocked.get(chunkKey);
+      if ((prevMask & MASK_VALID) != 0L && (prevMask & MASK_OCEAN_REACHABLE) != 0L) {
+        float prevDist = unpackFlowD1(existingFlow.get(chunkKey));
+        if (0.0f > prevDist) prevDist = unpackDist(prevMask);
+        if (distA >= prevDist - 8.0f) continue;
       }
 
-      int cx = (int) (cKey >> 32);
-      int cz = (int) cKey;
-      float dB = dist2.get(cKey);
+      int chunkX = (int) (chunkKey >> 32);
+      int chunkZ = (int) chunkKey;
+      float distB = dist2.get(chunkKey);
 
-      float dW = dist1.get(packChunk(cx - 1, cz));
-      float dE = dist1.get(packChunk(cx + 1, cz));
-      float dN = dist1.get(packChunk(cx, cz - 1));
-      float dS = dist1.get(packChunk(cx, cz + 1));
+      float distW = dist1.get(packChunk(chunkX - 1, chunkZ));
+      float distE = dist1.get(packChunk(chunkX + 1, chunkZ));
+      float distN = dist1.get(packChunk(chunkX, chunkZ - 1));
+      float distS = dist1.get(packChunk(chunkX, chunkZ + 1));
 
       float gradX = 0.0f;
-      if (Float.isFinite(dE) && Float.isFinite(dW)) gradX = (dE - dW) * 0.5f;
-      else if (Float.isFinite(dE)) gradX = dE - dA;
-      else if (Float.isFinite(dW)) gradX = dA - dW;
+      if (Float.isFinite(distE) && Float.isFinite(distW)) gradX = (distE - distW) * 0.5f;
+      else if (Float.isFinite(distE)) gradX = distE - distA;
+      else if (Float.isFinite(distW)) gradX = distA - distW;
 
       float gradZ = 0.0f;
-      if (Float.isFinite(dS) && Float.isFinite(dN)) gradZ = (dS - dN) * 0.5f;
-      else if (Float.isFinite(dS)) gradZ = dS - dA;
-      else if (Float.isFinite(dN)) gradZ = dA - dN;
+      if (Float.isFinite(distS) && Float.isFinite(distN)) gradZ = (distS - distN) * 0.5f;
+      else if (Float.isFinite(distS)) gradZ = distS - distA;
+      else if (Float.isFinite(distN)) gradZ = distA - distN;
 
-      float vLen = Mth.sqrt(gradX * gradX + gradZ * gradZ);
-      float fdx = vLen > 1.0e-3f ? (gradX / vLen) : 0.7071f;
-      float fdz = vLen > 1.0e-3f ? (gradZ / vLen) : 0.7071f;
+      float vecLen = Mth.sqrt(gradX * gradX + gradZ * gradZ);
+      float dirX = vecLen > 1.0e-3f ? (gradX / vecLen) : 0.7071f;
+      float dirZ = vecLen > 1.0e-3f ? (gradZ / vecLen) : 0.7071f;
 
-      float blend2 = (9000.0f > dB) ? Mth.clamp(0.5f * (1.0f - (dB - dA) / 96.0f), 0.0f, 0.5f) : 0.0f;
-      newFlows.put(cKey, packFlowData(dA, dB, blend2));
+      float blend2 = (9000.0f > distB) ? Mth.clamp(0.5f * (1.0f - (distB - distA) / 96.0f), 0.0f, 0.5f) : 0.0f;
+      newFlows.put(chunkKey, packFlowData(distA, distB, blend2));
 
-      boolean hasLand = landChunks.contains(cKey);
-      newLocks.put(cKey, packChunkMask(src1.get(cKey), fdx, fdz, dA, hasLand, false, hasLand, true));
+      boolean hasLand = landChunks.contains(chunkKey);
+      newLocks.put(chunkKey, packChunkMask(src1.get(chunkKey), dirX, dirZ, distA, hasLand, false, hasLand, true));
     }
 
-    if (hasAnyValidOceanSource) {
-      for (long sKey : scannedChunks) {
-        if ((existingLocked.get(sKey) & MASK_VALID) != 0L || newLocks.containsKey(sKey)) continue;
-        int cx = (int) (sKey >> 32);
-        int cz = (int) (sKey & 0xFFFFFFFFL);
-        if (minCx > cx || cx > maxCx || minCz > cz || cz > maxCz) continue;
-        boolean isLand = isStrictLandSnapshot(cx, cz, landChunks, land4m);
-        newLocks.put(sKey, packChunkMask(0, 0.7071f, 0.7071f, 0.0f, false, isLand, isLand || landChunks.contains(sKey), false));
+    for (long scanKey : scannedChunks) {
+      if ((existingLocked.get(scanKey) & MASK_VALID) != 0L || newLocks.containsKey(scanKey)) continue;
+      int chunkX = (int) (scanKey >> 32);
+      int chunkZ = (int) (scanKey & 0xFFFFFFFFL);
+      if (minCx > chunkX || chunkX > maxCx || minCz > chunkZ || chunkZ > maxCz) continue;
+      if (isStrictLandSnapshot(chunkX, chunkZ, landChunks, land4m)) {
+        newLocks.put(scanKey, packChunkMask(0, 0.7071f, 0.7071f, 0.0f, false, true, true, false));
       }
     }
+
+    if (newLocks.isEmpty()) return;
 
     Minecraft.getInstance().execute(() -> {
       boolean changed = false;
       for (var entry : newLocks.long2LongEntrySet()) {
-        long k = entry.getLongKey();
-        LOCKED_CHUNK_MASKS.put(k, entry.getLongValue());
-        long fl = newFlows.get(k);
-        if (fl != 0L) CHUNK_FLOW_PACKED.put(k, fl);
+        long key = entry.getLongKey();
+        LOCKED_CHUNK_MASKS.put(key, entry.getLongValue());
+        long flow = newFlows.get(key);
+        if (flow != 0L) CHUNK_FLOW_PACKED.put(key, flow);
         changed = true;
       }
       if (changed) {
+        invalidateFastWaveGrid();
         dirty = true;
         saveToDisk();
         com.genesiz.hexacreatecore.threedified.volumetrics.hooks.WaterTideVolumetricHook.onFlowFieldUpdated();
@@ -1803,16 +1712,16 @@ public final class OceanWaveMarkerField {
     });
   }
 
-  private static boolean isStrictLandSnapshot(int cx, int cz, LongOpenHashSet landChunks, LongOpenHashSet land4m) {
-    long key = packChunk(cx, cz);
+  private static boolean isStrictLandSnapshot(int chunkX, int chunkZ, LongOpenHashSet landChunks, LongOpenHashSet land4m) {
+    long key = packChunk(chunkX, chunkZ);
     if (!landChunks.contains(key)) return false;
     if (!land4m.isEmpty()) {
-      int gx0 = cx << 2;
-      int gz0 = cz << 2;
+      int cellX0 = chunkX << 2;
+      int cellZ0 = chunkZ << 2;
       int landCells = 0;
       for (int dz = 0; 4 != dz; dz++) {
         for (int dx = 0; 4 != dx; dx++) {
-          if (land4m.contains(packChunk(gx0 + dx, gz0 + dz))) landCells++;
+          if (land4m.contains(packChunk(cellX0 + dx, cellZ0 + dz))) landCells++;
         }
       }
       return landCells >= 13;
@@ -1820,40 +1729,29 @@ public final class OceanWaveMarkerField {
     return true;
   }
 
-  private static boolean isNearLandSnapshot(int cx, int cz, LongOpenHashSet landChunks) {
-    for (int dz = -1; 1 >= dz; dz++) {
-      for (int dx = -1; 1 >= dx; dx++) {
-        if (landChunks.contains(packChunk(cx + dx, cz + dz))) return true;
-      }
-    }
-    return false;
-  }
+  private static int getOrBuildWaveGridSlot(int chunkX, int chunkZ) {
+    int slot = ((chunkZ & WAVE_GRID_MASK) << 6) | (chunkX & WAVE_GRID_MASK);
+    long key = packChunk(chunkX, chunkZ);
+    int epoch = waveGridEpoch;
 
-
-  private static int getOrBuildWaveGridSlot(int cx, int cz) {
-    int slot = ((cz & WAVE_GRID_MASK) << 6) | (cx & WAVE_GRID_MASK);
-    long key = packChunk(cx, cz);
-    int ep = waveGridEpoch;
-
-    if (GRID_CHUNK_KEYS[slot] == key && GRID_SLOT_EPOCH[slot] == ep) {
+    if (GRID_CHUNK_KEYS[slot] == key && GRID_SLOT_EPOCH[slot] == epoch) {
       return slot;
     }
 
     long mask = LOCKED_CHUNK_MASKS.get(key);
     GRID_MASKS[slot] = mask;
-    float d00 = sampleTravelDistAtChunk(cx, cz, -1.0f);
+    float d00 = sampleTravelDistAtChunk(chunkX, chunkZ, -1.0f);
 
     if (d00 >= 0.0f) {
-
       GRID_D00[slot] = d00;
-      GRID_D10[slot] = sampleTravelDistAtChunk(cx + 1, cz, d00);
-      GRID_D01[slot] = sampleTravelDistAtChunk(cx, cz + 1, d00);
-      GRID_D11[slot] = sampleTravelDistAtChunk(cx + 1, cz + 1, d00);
+      GRID_D10[slot] = sampleTravelDistAtChunk(chunkX + 1, chunkZ, d00);
+      GRID_D01[slot] = sampleTravelDistAtChunk(chunkX, chunkZ + 1, d00);
+      GRID_D11[slot] = sampleTravelDistAtChunk(chunkX + 1, chunkZ + 1, d00);
 
       long f00 = CHUNK_FLOW_PACKED.get(key);
-      long f10 = CHUNK_FLOW_PACKED.get(packChunk(cx + 1, cz));
-      long f01 = CHUNK_FLOW_PACKED.get(packChunk(cx, cz + 1));
-      long f11 = CHUNK_FLOW_PACKED.get(packChunk(cx + 1, cz + 1));
+      long f10 = CHUNK_FLOW_PACKED.get(packChunk(chunkX + 1, chunkZ));
+      long f01 = CHUNK_FLOW_PACKED.get(packChunk(chunkX, chunkZ + 1));
+      long f11 = CHUNK_FLOW_PACKED.get(packChunk(chunkX + 1, chunkZ + 1));
 
       GRID_B00[slot] = unpackFlowBlend(f00);
       GRID_B10[slot] = unpackFlowBlend(f10);
@@ -1861,51 +1759,59 @@ public final class OceanWaveMarkerField {
       GRID_B11[slot] = unpackFlowBlend(f11);
 
       float s00 = unpackFlowD2(f00);
-      float fb = (s00 >= 0.0f) ? s00 : d00;
+      float fallback = (s00 >= 0.0f) ? s00 : d00;
       float s10 = unpackFlowD2(f10);
       float s01 = unpackFlowD2(f01);
       float s11 = unpackFlowD2(f11);
 
-      GRID_S00[slot] = (s00 >= 0.0f) ? s00 : fb;
-      GRID_S10[slot] = (s10 >= 0.0f) ? s10 : fb;
-      GRID_S01[slot] = (s01 >= 0.0f) ? s01 : fb;
-      GRID_S11[slot] = (s11 >= 0.0f) ? s11 : fb;
-
+      GRID_S00[slot] = (s00 >= 0.0f) ? s00 : fallback;
+      GRID_S10[slot] = (s10 >= 0.0f) ? s10 : fallback;
+      GRID_S01[slot] = (s01 >= 0.0f) ? s01 : fallback;
+      GRID_S11[slot] = (s11 >= 0.0f) ? s11 : fallback;
     } else {
       GRID_D00[slot] = -1.0f;
     }
 
-    float bx = (cx << 4) + 8.0f;
-    float bz = (cz << 4) + 8.0f;
+    float baseX = (chunkX << 4) + 8.0f;
+    float baseZ = (chunkZ << 4) + 8.0f;
 
-    GRID_LAND_D00[slot] = sampleSmoothLandmassDist(bx, bz);
-    GRID_LAND_D10[slot] = sampleSmoothLandmassDist(bx + 16.0f, bz);
-    GRID_LAND_D01[slot] = sampleSmoothLandmassDist(bx, bz + 16.0f);
-    GRID_LAND_D11[slot] = sampleSmoothLandmassDist(bx + 16.0f, bz + 16.0f);
+    GRID_LAND_D00[slot] = sampleSmoothLandmassDist(baseX, baseZ);
+    GRID_LAND_D10[slot] = sampleSmoothLandmassDist(baseX + 16.0f, baseZ);
+    GRID_LAND_D01[slot] = sampleSmoothLandmassDist(baseX, baseZ + 16.0f);
+    GRID_LAND_D11[slot] = sampleSmoothLandmassDist(baseX + 16.0f, baseZ + 16.0f);
 
     GRID_CHUNK_KEYS[slot] = key;
-    GRID_SLOT_EPOCH[slot] = ep;
+    GRID_SLOT_EPOCH[slot] = epoch;
     return slot;
   }
 
-  public static float sampleFastChunkLandDist(int cx, int cz, float wx, float wz) {
-    float fx = (wx - 8.0f) * 0.0625f;
-    float fz = (wz - 8.0f) * 0.0625f;
-    int cx0 = Mth.floor(fx);
-    int cz0 = Mth.floor(fz);
-    int slot = getOrBuildWaveGridSlot(cx0, cz0);
+  public static float sampleFastChunkLandDist(int chunkX, int chunkZ, float worldX, float worldZ) {
+    float fracX = (worldX - 8.0f) * 0.0625f;
+    float fracZ = (worldZ - 8.0f) * 0.0625f;
+    int chunkX0 = Mth.floor(fracX);
+    int chunkZ0 = Mth.floor(fracZ);
+    int slot = getOrBuildWaveGridSlot(chunkX0, chunkZ0);
     float d00 = GRID_LAND_D00[slot];
     if (d00 >= 32.0f && GRID_LAND_D10[slot] >= 32.0f && GRID_LAND_D01[slot] >= 32.0f && GRID_LAND_D11[slot] >= 32.0f) {
       return 32.0f;
     }
-    float tx = fx - cx0;
-    float tz = fz - cz0;
-    float top = d00 + (GRID_LAND_D10[slot] - d00) * tx;
-    float bot = GRID_LAND_D01[slot] + (GRID_LAND_D11[slot] - GRID_LAND_D01[slot]) * tx;
-    return top + (bot - top) * tz;
+    float lerpX = fracX - chunkX0;
+    float lerpZ = fracZ - chunkZ0;
+    float top = d00 + (GRID_LAND_D10[slot] - d00) * lerpX;
+    float bot = GRID_LAND_D01[slot] + (GRID_LAND_D11[slot] - GRID_LAND_D01[slot]) * lerpX;
+    return top + (bot - top) * lerpZ;
   }
 
-
+  private static float sampleTravelDistAtChunk(int chunkX, int chunkZ, float fallbackDist) {
+    long key = packChunk(chunkX, chunkZ);
+    float dist = unpackFlowD1(CHUNK_FLOW_PACKED.get(key));
+    if (dist >= 0.0f) return dist;
+    long mask = LOCKED_CHUNK_MASKS.get(key);
+    if ((mask & MASK_VALID) != 0L && (mask & MASK_OCEAN_REACHABLE) != 0L) {
+      return unpackDist(mask);
+    }
+    return fallbackDist;
+  }
 
 }
 

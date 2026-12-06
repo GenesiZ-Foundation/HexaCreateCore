@@ -63,23 +63,54 @@ public final class WaterTideVolumetricHook {
   private static float lastFrameTimeSeconds = 0.0f;
   private static float lastFrameTideOffset = 0.0f;
 
+  private static double prevCamX = Double.NaN;
+  private static double prevCamZ = Double.NaN;
+  private static float smoothedHorizSpeed = 0.0f;
+
+
   private WaterTideVolumetricHook() {}
 
   public static int getActiveSectionRevision() { return activeSectionRevision; }
   public static boolean hasActiveRenderedSections() { return !TRACKED_SECTIONS.isEmpty(); }
 
   public static boolean isSectionActivelyRendered(int sectionX, int sectionY, int sectionZ) {
-    return !TRACKED_SECTIONS.isEmpty() && TRACKED_SECTIONS.contains(SectionPos.asLong(sectionX, sectionY, sectionZ));
+    if (TRACKED_SECTIONS.isEmpty()) return false;
+    long secKey = SectionPos.asLong(sectionX, sectionY, sectionZ);
+    if (!TRACKED_SECTIONS.contains(secKey)) return false;
+
+    long chunkKey = (((long) sectionX) << 32) ^ (sectionZ & 0xFFFFFFFFL);
+    WaterTideVoxelSimulator.ChunkScanResult scan = ACTIVE_VANILLA_CHUNKS.get(chunkKey);
+    if (scan == null || !scan.readyToRender) return false;
+    if (scan.oceanGrid != null || scan.farQuads != null) return true;
+
+    int centerCx = lastCenterCx;
+    int centerCz = lastCenterCz;
+    int activeRadius = lastActiveChunkRadius;
+    if (centerCx == Integer.MIN_VALUE || 0 >= activeRadius) return false;
+    return VOXEL_SIM.isChunkBatchReady(sectionX, sectionZ, centerCx, centerCz, activeRadius + 1);
   }
 
   public static boolean checkAndNotifyThreadWaterSuppressed() {
     long pos = MeshThreadPosTracker.get();
     if (pos == Long.MIN_VALUE) return false;
-    int wx = BlockPos.getX(pos);
-    int wy = BlockPos.getY(pos);
-    int wz = BlockPos.getZ(pos);
-    WaterTideVoxelSimulator.ChunkScanResult scan = ACTIVE_VANILLA_CHUNKS.get((((long) (wx >> 4)) << 32) ^ ((wz >> 4) & 0xFFFFFFFFL));
-    return scan != null && scan.isSuppressedAt(wx, wy, wz, pos);
+    int worldX = BlockPos.getX(pos);
+    int worldY = BlockPos.getY(pos);
+    int worldZ = BlockPos.getZ(pos);
+    int chunkX = worldX >> 4;
+    int chunkZ = worldZ >> 4;
+    long chunkKey = (((long) chunkX) << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    WaterTideVoxelSimulator.ChunkScanResult scan = ACTIVE_VANILLA_CHUNKS.get(chunkKey);
+    if (scan == null || !scan.readyToRender) return false;
+    if (!scan.isSuppressedAt(worldX, worldY, worldZ, pos)) return false;
+
+    if (scan.oceanGrid != null || scan.farQuads != null) {
+      return true;
+    }
+    int centerCx = lastCenterCx;
+    int centerCz = lastCenterCz;
+    int activeRadius = lastActiveChunkRadius;
+    if (centerCx == Integer.MIN_VALUE || 0 >= activeRadius) return false;
+    return VOXEL_SIM.isChunkBatchReady(chunkX, chunkZ, centerCx, centerCz, activeRadius + 1);
   }
 
   public static void clear() {
@@ -103,6 +134,9 @@ public final class WaterTideVolumetricHook {
     lastCenterCz = Integer.MIN_VALUE;
     lastActiveChunkRadius = -1;
     lastTotalChunkRadius = -1;
+    prevCamX = Double.NaN;
+    prevCamZ = Double.NaN;
+    smoothedHorizSpeed = 0.0f;
   }
 
   public static void invalidateChunk(int cx, int cz) {
@@ -188,14 +222,18 @@ public final class WaterTideVolumetricHook {
       while (evictIt.hasNext()) {
         var entry = evictIt.next();
         long chunkKey = entry.getKey();
-        int cx = (int) (chunkKey >> 32);
-        int cz = (int) chunkKey;
-        if (Math.abs(cx - centerCx) > totalChunkRadius || Math.abs(cz - centerCz) > totalChunkRadius) {
+        int chunkX = (int) (chunkKey >> 32);
+        int chunkZ = (int) chunkKey;
+        if (Math.abs(chunkX - centerCx) > totalChunkRadius || Math.abs(chunkZ - centerCz) > totalChunkRadius) {
           if (!FAR_LOD_CHUNKS.remove(chunkKey)) {
-            VOXEL_SIM.removeChunkBricks(cx, cz);
+            VOXEL_SIM.removeChunkBricks(chunkX, chunkZ);
           }
-          VOXEL_SIM.invalidateBufferedChunk(cx, cz);
-          for (long secKey : entry.getValue().dirtySections) PENDING_DIRTY_SECTIONS.add(secKey);
+          VOXEL_SIM.invalidateBufferedChunk(chunkX, chunkZ);
+          WaterTideVoxelSimulator.ChunkScanResult evictedScan = entry.getValue();
+          for (long secKey : evictedScan.waterSections) {
+            if (TRACKED_SECTIONS.remove(secKey)) sectionsChanged = true;
+          }
+          for (long secKey : evictedScan.dirtySections) PENDING_DIRTY_SECTIONS.add(secKey);
           evictIt.remove();
           evictedAny = true;
         }
@@ -208,18 +246,21 @@ public final class WaterTideVolumetricHook {
       activeChunkRadius != lastActiveChunkRadius ||
       totalChunkRadius != lastTotalChunkRadius
     ) {
+      if (centerCx != lastCenterCx || centerCz != lastCenterCz || activeChunkRadius != lastActiveChunkRadius) {
+        sectionsChanged = true;
+      }
       for (int ring = 0; ring <= totalChunkRadius; ring++) {
         boolean wantFullDetail = activeChunkRadius >= ring;
         for (int dz = -ring; dz <= ring; dz++) {
           for (int dx = -ring; dx <= ring; dx++) {
             if (Math.abs(dx) != ring && Math.abs(dz) != ring) continue;
-            int cx = centerCx + dx;
-            int cz = centerCz + dz;
-            long chunkKey = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
+            int chunkX = centerCx + dx;
+            int chunkZ = centerCz + dz;
+            long chunkKey = (((long) chunkX) << 32) ^ (chunkZ & 0xFFFFFFFFL);
             boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey);
             boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(chunkKey);
             if (!alreadyScanned || (wantFullDetail == isCurrentlyFar)) {
-              enqueueChunkAndNeighbors(cx, cz, false);
+              enqueueChunkAndNeighbors(chunkX, chunkZ, false);
             }
           }
         }
@@ -233,7 +274,8 @@ public final class WaterTideVolumetricHook {
     int promotedCount = 0;
     int freshScanCount = 0;
     int batchLimit = 64;
-    int maxFreshScansPerTick = 16;
+    int maxFreshScansPerFrame = (smoothedHorizSpeed > 0.70f) ? 8 : 14;
+    long scanDeadlineNanos = System.nanoTime() + 1_200_000L;
     var chunkSource = level.getChunkSource();
     LongArrayList deferredKeys = null;
 
@@ -241,9 +283,9 @@ public final class WaterTideVolumetricHook {
       long chunkKey = PENDING_PROMOTION_QUEUE.removeLong(0);
       PENDING_PROMOTION_SET.remove(chunkKey);
 
-      int cx = (int) (chunkKey >> 32);
-      int cz = (int) chunkKey;
-      int distChebyshev = Math.max(Math.abs(cx - centerCx), Math.abs(cz - centerCz));
+      int chunkX = (int) (chunkKey >> 32);
+      int chunkZ = (int) chunkKey;
+      int distChebyshev = Math.max(Math.abs(chunkX - centerCx), Math.abs(chunkZ - centerCz));
       if (distChebyshev > totalChunkRadius) {
         DIRTY_VANILLA_CHUNKS.remove(chunkKey);
         continue;
@@ -257,7 +299,7 @@ public final class WaterTideVolumetricHook {
 
       if (!alreadyScanned || isDirty || needsLodSwitch) {
         if (wantFullDetail && !isDirty) {
-          WaterTideVoxelSimulator.ChunkScanResult restored = VOXEL_SIM.restoreBufferedChunk(cx, cz);
+          WaterTideVoxelSimulator.ChunkScanResult restored = VOXEL_SIM.restoreBufferedChunk(chunkX, chunkZ);
           if (restored != null) {
             FAR_LOD_CHUNKS.remove(chunkKey);
             ACTIVE_VANILLA_CHUNKS.put(chunkKey, restored);
@@ -269,13 +311,13 @@ public final class WaterTideVolumetricHook {
           }
         }
 
-        if (freshScanCount >= maxFreshScansPerTick) {
+        if (freshScanCount >= maxFreshScansPerFrame || (freshScanCount > 0 && System.nanoTime() > scanDeadlineNanos)) {
           if (deferredKeys == null) deferredKeys = new LongArrayList(64);
           deferredKeys.add(chunkKey);
           continue;
         }
 
-        LevelChunk vanillaChunk = chunkSource.getChunkNow(cx, cz);
+        LevelChunk vanillaChunk = chunkSource.getChunkNow(chunkX, chunkZ);
         if (vanillaChunk == null) {
           if (deferredKeys == null) deferredKeys = new LongArrayList(64);
           deferredKeys.add(chunkKey);
@@ -284,7 +326,7 @@ public final class WaterTideVolumetricHook {
 
         promotedCount++;
         freshScanCount++;
-        promoteSingleLoadedChunk(level, vanillaChunk, chunkKey, cx, cz, wantFullDetail, dict);
+        promoteSingleLoadedChunk(level, vanillaChunk, chunkKey, chunkX, chunkZ, wantFullDetail, dict);
       }
     }
 
@@ -333,6 +375,20 @@ public final class WaterTideVolumetricHook {
     }
 
     Vec3 camPos = camera.getPosition();
+    if (Double.isNaN(prevCamX)) {
+      prevCamX = camPos.x;
+      prevCamZ = camPos.z;
+    } else {
+      double moveDx = camPos.x - prevCamX;
+      double moveDz = camPos.z - prevCamZ;
+      prevCamX = camPos.x;
+      prevCamZ = camPos.z;
+      float instSpeed = (float) Math.sqrt(moveDx * moveDx + moveDz * moveDz);
+      if (16.0f > instSpeed) {
+        smoothedHorizSpeed = smoothedHorizSpeed * 0.85f + instSpeed * 0.15f;
+      }
+    }
+
     LIGHT_PROBE.set(Mth.floor(camPos.x), Mth.floor(camPos.y), Mth.floor(camPos.z));
     if (camPos.y < (level.getSeaLevel() - 4.0) && level.getBrightness(LightLayer.SKY, LIGHT_PROBE) == 0) {
       flushPendingSectionRebuilds(8);
@@ -439,6 +495,7 @@ public final class WaterTideVolumetricHook {
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
   }
+
 
   private static void emitFallbackFarQuads(
     VertexConsumer vc, Matrix4f mat, WaterTideVoxelSimulator.ChunkScanResult scan,
