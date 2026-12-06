@@ -72,6 +72,16 @@ public final class WaterTideVoxelSimulator {
   private static final LongOpenHashSet SCRATCH_DIRTY_SECS = new LongOpenHashSet(16);
   private static final FloatArrayList SCRATCH_QUADS = new FloatArrayList(64);
 
+  private static final int[] SPAN_MASKS = {
+    0x0000, 0x0001, 0x0003, 0x0007, 0x000F, 0x001F, 0x003F, 0x007F,
+    0x00FF, 0x01FF, 0x03FF, 0x07FF, 0x0FFF, 0x1FFF, 0x3FFF, 0x7FFF, 0xFFFF
+  };
+
+  private static final float[] STEP_LUT = {
+    0.0f, 0.0625f, 0.125f, 0.1875f, 0.25f, 0.3125f, 0.375f, 0.4375f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f, 1.0f
+  };
+
   private static final byte[] CHUNK_DELTA_SCRATCH = new byte[256];
   private static final boolean[] CHUNK_USED_SCRATCH = new boolean[256];
   private static boolean frameDeepEnabled = true;
@@ -2028,14 +2038,15 @@ public final class WaterTideVoxelSimulator {
   }
 
 
-  private void emitRowSideRuns(VertexConsumer vc, Matrix4f mat, int mask, float baseX, float vy0, float vy1, float fz, boolean isNorth, int col) {
+  private static void emitRowSideRuns(VertexConsumer vc, Matrix4f mat, int mask, float baseX, float vy0, float vy1, float fz, boolean isNorth, int col) {
+    float[] step = STEP_LUT;
+    int[] spans = SPAN_MASKS;
     while (mask != 0) {
       int x0 = Integer.numberOfTrailingZeros(mask);
-      int shifted = mask >>> x0;
-      int w = Integer.numberOfTrailingZeros(~shifted);
-      int spanMask = ((w == 16) ? 0xFFFF : ((1 << w) - 1)) << x0;
-      mask &= ~spanMask;
-      float fx0 = baseX + x0 * VOXEL_STEP, fx1 = fx0 + w * VOXEL_STEP;
+      int w = Integer.numberOfTrailingZeros(~(mask >>> x0));
+      mask &= ~(spans[w] << x0);
+      float fx0 = baseX + step[x0];
+      float fx1 = baseX + step[x0 + w];
       if (isNorth) {
         UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx1, vy1, fz, fx0, vy1, fz, fx0, vy0, fz, fx1, vy0, fz, col);
       } else {
@@ -2045,128 +2056,173 @@ public final class WaterTideVoxelSimulator {
   }
 
   private void emitBrickGreedyMesh(VertexConsumer vc, Matrix4f mat, VoxelBrick brick, float baseX, float baseY, float baseZ) {
-    if (brick.bits == null) return;
+    short[] bits = brick.bits;
+    if (bits == null) return;
     brick.ensureDetailArrays();
-    boolean isAir = brick.isAirBrick();
-    boolean isSwash = brick.isBeachSwash();
+    short[] solid = brick.solid;
+    short[] tone0 = brick.tone0;
+    short[] tone1 = brick.tone1;
+    short[] tone2 = brick.tone2;
+
+    int flags = brick.flags;
+    boolean isAir = (flags & VoxelBrick.FLAG_AIR) != 0;
+    boolean isSwash = (flags & VoxelBrick.FLAG_SWASH) != 0;
     int minY = (isAir || isSwash) ? 0 : 13;
     int maxY = isSwash ? 2 : 16;
     int[] palette = brick.wakePalette;
     int sideCol = isSwash ? palette[2] : brick.cachedSideCol;
     int[] expMask = GREEDY_EXP_MASK;
+    float[] step = STEP_LUT;
+    int[] spans = SPAN_MASKS;
 
     for (int y = minY; y != maxY; y++) {
-      float vy = baseY + (y + 1) * VOXEL_STEP;
       int rowOffset = y << 4;
-      boolean any = false;
-      for (int z = 0; z != 16; z++) {
-        int row = brick.bits[rowOffset + z] & 0xFFFF;
-        int above = (15 > y) ? ((brick.bits[((y + 1) << 4) + z] | brick.solid[((y + 1) << 4) + z]) & 0xFFFF) : 0;
-        int exp = row & ~above;
-        expMask[z] = exp;
-        if (exp != 0) any = true;
+      int any = 0;
+      if (15 > y) {
+        int aboveOffset = (y + 1) << 4;
+        for (int z = 0; z != 16; z++) {
+          int exp = (bits[rowOffset + z] & ~((bits[aboveOffset + z] | solid[aboveOffset + z]))) & 0xFFFF;
+          expMask[z] = exp;
+          any |= exp;
+        }
+      } else {
+        for (int z = 0; z != 16; z++) {
+          int exp = bits[rowOffset + z] & 0xFFFF;
+          expMask[z] = exp;
+          any |= exp;
+        }
       }
-      if (!any) continue;
+      if (any == 0) continue;
 
-      for (int z = 0; z != 16; z++) {
+      float vy = baseY + step[y + 1];
+      float fz0 = baseZ;
+      for (int z = 0; z != 16; z++, fz0 += VOXEL_STEP) {
         int mask = expMask[z];
         if (mask == 0) continue;
-        int b0 = brick.tone0[rowOffset + z] & 0xFFFF;
-        int b1 = brick.tone1[rowOffset + z] & 0xFFFF;
-        int b2 = brick.tone2[rowOffset + z] & 0xFFFF;
+        if (isAir) {
+          int airCol = palette[6];
+          while (mask != 0) {
+            int x0 = Integer.numberOfTrailingZeros(mask);
+            int w = Integer.numberOfTrailingZeros(~(mask >>> x0));
+            int spanMask = spans[w] << x0;
+            int d = 1;
+            while (16 > (z + d) && (expMask[z + d] & spanMask) == spanMask) {
+              expMask[z + d] &= ~spanMask;
+              d++;
+            }
+            expMask[z] &= ~spanMask;
+            UnifiedVolumetricEngine.renderColorVoxelQuad(
+              vc, mat, baseX + step[x0 + w], vy, baseZ + step[z + d],
+              baseX + step[x0], vy, baseZ + step[z + d],
+              baseX + step[x0], vy, fz0,
+              baseX + step[x0 + w], vy, fz0, airCol
+            );
+            mask = expMask[z];
+          }
+          continue;
+        }
+
+        int b0 = tone0[rowOffset + z] & 0xFFFF;
+        int b1 = tone1[rowOffset + z] & 0xFFFF;
+        int b2 = tone2[rowOffset + z] & 0xFFFF;
         while (mask != 0) {
           int x0 = Integer.numberOfTrailingZeros(mask);
           int bit0 = 1 << x0;
-          int tone = isAir ? 6 : (((b0 & bit0) != 0 ? 1 : 0) | ((b1 & bit0) != 0 ? 2 : 0) | ((b2 & bit0) != 0 ? 4 : 0));
-          int w = 1;
-          while (16 > (x0 + w)) {
-            int b = 1 << (x0 + w);
-            if ((mask & b) == 0) break;
-            int t = isAir ? 6 : (((b0 & b) != 0 ? 1 : 0) | ((b1 & b) != 0 ? 2 : 0) | ((b2 & b) != 0 ? 4 : 0));
-            if (t != tone) break;
-            w++;
-          }
-          int spanMask = ((w == 16) ? 0xFFFF : ((1 << w) - 1)) << x0;
-          int exp0 = ((tone & 1) != 0) ? spanMask : 0;
-          int exp1 = ((tone & 2) != 0) ? spanMask : 0;
-          int exp2 = ((tone & 4) != 0) ? spanMask : 0;
+          int t0 = (b0 & bit0) != 0 ? 0xFFFF : 0;
+          int t1 = (b1 & bit0) != 0 ? 0xFFFF : 0;
+          int t2 = (b2 & bit0) != 0 ? 0xFFFF : 0;
+          int tone = (t0 & 1) | (t1 & 2) | (t2 & 4);
+
+          int sameRow = mask & ~(b0 ^ t0) & ~(b1 ^ t1) & ~(b2 ^ t2);
+          int w = Integer.numberOfTrailingZeros(~(sameRow >>> x0));
+          int spanMask = spans[w] << x0;
+          int exp0 = t0 & spanMask;
+          int exp1 = t1 & spanMask;
+          int exp2 = t2 & spanMask;
+
           int d = 1;
           while (16 > (z + d)) {
             int nz = rowOffset + z + d;
             if ((expMask[z + d] & spanMask) != spanMask) break;
-            if (!isAir && ((brick.tone0[nz] & spanMask) != exp0 || (brick.tone1[nz] & spanMask) != exp1 || (brick.tone2[nz] & spanMask) != exp2)) break;
+            if (((tone0[nz] & spanMask) != exp0) || ((tone1[nz] & spanMask) != exp1) || ((tone2[nz] & spanMask) != exp2)) break;
             expMask[z + d] &= ~spanMask;
             d++;
           }
           expMask[z] &= ~spanMask;
-          float fx0 = baseX + x0 * VOXEL_STEP, fx1 = fx0 + w * VOXEL_STEP;
-          float fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          float fx0 = baseX + step[x0], fx1 = baseX + step[x0 + w];
+          float fz1 = baseZ + step[z + d];
           UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx1, vy, fz1, fx0, vy, fz1, fx0, vy, fz0, fx1, vy, fz0, palette[tone]);
           mask = expMask[z];
         }
       }
     }
-        int sideStartY = (isAir || isSwash) ? 0 : 13;
     int[] westByZ = GREEDY_WEST_BY_Z, eastByZ = GREEDY_EAST_BY_Z;
     boolean deepEnabled = frameDeepEnabled;
     float syncTime = frameWaveStep * 0.05f;
 
-    for (int y = sideStartY; y != maxY; y++) {
-      float vy0 = baseY + y * VOXEL_STEP, vy1 = vy0 + VOXEL_STEP;
+    VoxelBrick bn = brick.north, bs = brick.south, bw = brick.west, be = brick.east;
+    int nMode = (bn == null || (bn.flags & VoxelBrick.FLAG_AIR) != 0) ? 0
+              : ((bn.flags & VoxelBrick.FLAG_SWASH) != 0 ? 1 : (bn.canFastRender() ? 2 : 3));
+    int sMode = (bs == null || (bs.flags & VoxelBrick.FLAG_AIR) != 0) ? 0
+              : ((bs.flags & VoxelBrick.FLAG_SWASH) != 0 ? 1 : (bs.canFastRender() ? 2 : 3));
+    int wMode = (bw == null || (bw.flags & VoxelBrick.FLAG_AIR) != 0) ? 0
+              : ((bw.flags & VoxelBrick.FLAG_SWASH) != 0 ? 1 : (bw.canFastRender() ? 2 : 3));
+    int eMode = (be == null || (be.flags & VoxelBrick.FLAG_AIR) != 0) ? 0
+              : ((be.flags & VoxelBrick.FLAG_SWASH) != 0 ? 1 : (be.canFastRender() ? 2 : 3));
+
+    int nFastTop = (nMode == 2) ? (14 + getBatchCommittedDelta(bn, syncTime, deepEnabled)) : -1;
+    int sFastTop = (sMode == 2) ? (14 + getBatchCommittedDelta(bs, syncTime, deepEnabled)) : -1;
+    int wFastTop = (wMode == 2) ? (14 + getBatchCommittedDelta(bw, syncTime, deepEnabled)) : -1;
+    int eFastTop = (eMode == 2) ? (14 + getBatchCommittedDelta(be, syncTime, deepEnabled)) : -1;
+
+    for (int y = minY; y != maxY; y++) {
       int rowOffset = y << 4;
-      boolean anyWE = false;
+      int northBorderOcc = (nMode == 0) ? 0
+        : (nMode == 2 ? (nFastTop >= y ? 0xFFFF : 0)
+        : (nMode == 1 ? (bn.bits != null ? (bn.bits[rowOffset + 15] & 0xFFFF) : 0)
+        : (((bn.bits != null ? bn.bits[rowOffset + 15] : 0) | (bn.solid != null ? bn.solid[rowOffset + 15] : 0)) & 0xFFFF)));
 
-      int northBorderOcc = 0;
-      if (brick.north != null && !brick.north.isAirBrick()) {
-        if (brick.north.isBeachSwash()) northBorderOcc = (brick.north.bits != null) ? (brick.north.bits[rowOffset + 15] & 0xFFFF) : 0;
-        else if (brick.north.canFastRender()) northBorderOcc = ((14 + getBatchCommittedDelta(brick.north, syncTime, deepEnabled)) >= y) ? 0xFFFF : 0;
-        else northBorderOcc = ((brick.north.bits != null ? brick.north.bits[rowOffset + 15] : 0) | (brick.north.solid != null ? brick.north.solid[rowOffset + 15] : 0)) & 0xFFFF;
-      }
+      int southBorderOcc = (sMode == 0) ? 0
+        : (sMode == 2 ? (sFastTop >= y ? 0xFFFF : 0)
+        : (sMode == 1 ? (bs.bits != null ? (bs.bits[rowOffset] & 0xFFFF) : 0)
+        : (((bs.bits != null ? bs.bits[rowOffset] : 0) | (bs.solid != null ? bs.solid[rowOffset] : 0)) & 0xFFFF)));
 
-      int southBorderOcc = 0;
-      if (brick.south != null && !brick.south.isAirBrick()) {
-        if (brick.south.isBeachSwash()) southBorderOcc = (brick.south.bits != null) ? (brick.south.bits[rowOffset] & 0xFFFF) : 0;
-        else if (brick.south.canFastRender()) southBorderOcc = ((14 + getBatchCommittedDelta(brick.south, syncTime, deepEnabled)) >= y) ? 0xFFFF : 0;
-        else southBorderOcc = ((brick.south.bits != null ? brick.south.bits[rowOffset] : 0) | (brick.south.solid != null ? brick.south.solid[rowOffset] : 0)) & 0xFFFF;
-      }
-
-      boolean westFastClosed = false, westHasBits = false;
-      if (brick.west != null && !brick.west.isAirBrick()) {
-        if (!brick.west.isBeachSwash() && brick.west.canFastRender()) westFastClosed = (14 + getBatchCommittedDelta(brick.west, syncTime, deepEnabled)) >= y;
-        else westHasBits = (brick.west.bits != null || brick.west.solid != null);
-      }
-
-      boolean eastFastClosed = false, eastHasBits = false;
-      if (brick.east != null && !brick.east.isAirBrick()) {
-        if (!brick.east.isBeachSwash() && brick.east.canFastRender()) eastFastClosed = (14 + getBatchCommittedDelta(brick.east, syncTime, deepEnabled)) >= y;
-        else eastHasBits = (brick.east.bits != null || brick.east.solid != null);
-      }
+      boolean westFastClosed = (wMode == 2) && (wFastTop >= y);
+      boolean westHasBits = (wMode == 1 || wMode == 3) && (bw.bits != null || bw.solid != null);
+      boolean eastFastClosed = (eMode == 2) && (eFastTop >= y);
+      boolean eastHasBits = (eMode == 1 || eMode == 3) && (be.bits != null || be.solid != null);
 
       if (northBorderOcc == 0xFFFF && southBorderOcc == 0xFFFF && westFastClosed && eastFastClosed) {
         boolean fullSolid = true;
         for (int z = 0; 16 != z; z++) {
-          if ((brick.bits[rowOffset + z] & 0xFFFF) != 0xFFFF) { fullSolid = false; break; }
+          if ((bits[rowOffset + z] & 0xFFFF) != 0xFFFF) { fullSolid = false; break; }
         }
         if (fullSolid) continue;
       }
 
-      for (int z = 0; z != 16; z++) {
-        int row = brick.bits[rowOffset + z] & 0xFFFF;
-        if (row == 0) { westByZ[z] = 0; eastByZ[z] = 0; continue; }
-        int nOcc = (z > 0) ? ((brick.bits[rowOffset + z - 1] | brick.solid[rowOffset + z - 1]) & 0xFFFF) : northBorderOcc;
-        int sOcc = (15 > z) ? ((brick.bits[rowOffset + z + 1] | brick.solid[rowOffset + z + 1]) & 0xFFFF) : southBorderOcc;
-        int nRun = row & ~nOcc;
-        if (nRun != 0) emitRowSideRuns(vc, mat, nRun, baseX, vy0, vy1, baseZ + z * VOXEL_STEP, true, sideCol);
-        int sRun = row & ~sOcc;
-        if (sRun != 0) emitRowSideRuns(vc, mat, sRun, baseX, vy0, vy1, baseZ + (z + 1) * VOXEL_STEP, false, sideCol);
+      float vy0 = baseY + step[y], vy1 = baseY + step[y + 1];
+      int anyWE = 0;
+      float fzRow = baseZ;
 
-        boolean wClosed = westHasBits ? ((((brick.west.bits != null ? brick.west.bits[rowOffset + z] : 0) | (brick.west.solid != null ? brick.west.solid[rowOffset + z] : 0)) & 0x8000) != 0) : westFastClosed;
-        boolean eClosed = eastHasBits ? ((((brick.east.bits != null ? brick.east.bits[rowOffset + z] : 0) | (brick.east.solid != null ? brick.east.solid[rowOffset + z] : 0)) & 1) != 0) : eastFastClosed;
-        westByZ[z] = row & ~(((row << 1) & 0xFFFE) | (wClosed ? 1 : 0));
-        eastByZ[z] = row & ~(((row >>> 1) & 0x7FFF) | (eClosed ? 0x8000 : 0));
-        if ((westByZ[z] | eastByZ[z]) != 0) anyWE = true;
+      for (int z = 0; z != 16; z++, fzRow += VOXEL_STEP) {
+        int row = bits[rowOffset + z] & 0xFFFF;
+        if (row == 0) { westByZ[z] = 0; eastByZ[z] = 0; continue; }
+        int nOcc = (z > 0) ? ((bits[rowOffset + z - 1] | solid[rowOffset + z - 1]) & 0xFFFF) : northBorderOcc;
+        int sOcc = (15 > z) ? ((bits[rowOffset + z + 1] | solid[rowOffset + z + 1]) & 0xFFFF) : southBorderOcc;
+        int nRun = row & ~nOcc;
+        if (nRun != 0) emitRowSideRuns(vc, mat, nRun, baseX, vy0, vy1, fzRow, true, sideCol);
+        int sRun = row & ~sOcc;
+        if (sRun != 0) emitRowSideRuns(vc, mat, sRun, baseX, vy0, vy1, fzRow + VOXEL_STEP, false, sideCol);
+
+        boolean wClosed = westHasBits ? ((((bw.bits != null ? bw.bits[rowOffset + z] : 0) | (bw.solid != null ? bw.solid[rowOffset + z] : 0)) & 0x8000) != 0) : westFastClosed;
+        boolean eClosed = eastHasBits ? ((((be.bits != null ? be.bits[rowOffset + z] : 0) | (be.solid != null ? be.solid[rowOffset + z] : 0)) & 1) != 0) : eastFastClosed;
+        int wm = row & ~(((row << 1) & 0xFFFE) | (wClosed ? 1 : 0));
+        int em = row & ~(((row >>> 1) & 0x7FFF) | (eClosed ? 0x8000 : 0));
+        westByZ[z] = wm;
+        eastByZ[z] = em;
+        anyWE |= (wm | em);
       }
-      if (!anyWE) continue;
+      if (anyWE == 0) continue;
 
       for (int z = 0; z != 16; z++) {
         int wm = westByZ[z];
@@ -2174,7 +2230,7 @@ public final class WaterTideVoxelSimulator {
           int x = Integer.numberOfTrailingZeros(wm), bit = 1 << x, d = 1;
           while (16 > (z + d) && (westByZ[z + d] & bit) != 0) { westByZ[z + d] &= ~bit; d++; }
           westByZ[z] &= ~bit;
-          float fx = baseX + x * VOXEL_STEP, fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          float fx = baseX + step[x], fz0 = baseZ + step[z], fz1 = baseZ + step[z + d];
           UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx, vy1, fz0, fx, vy1, fz1, fx, vy0, fz1, fx, vy0, fz0, sideCol);
           wm = westByZ[z];
         }
@@ -2183,7 +2239,7 @@ public final class WaterTideVoxelSimulator {
           int x = Integer.numberOfTrailingZeros(em), bit = 1 << x, d = 1;
           while (16 > (z + d) && (eastByZ[z + d] & bit) != 0) { eastByZ[z + d] &= ~bit; d++; }
           eastByZ[z] &= ~bit;
-          float fx = baseX + (x + 1) * VOXEL_STEP, fz0 = baseZ + z * VOXEL_STEP, fz1 = fz0 + d * VOXEL_STEP;
+          float fx = baseX + step[x + 1], fz0 = baseZ + step[z], fz1 = baseZ + step[z + d];
           UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, fx, vy1, fz1, fx, vy1, fz0, fx, vy0, fz0, fx, vy0, fz1, sideCol);
           em = eastByZ[z];
         }
