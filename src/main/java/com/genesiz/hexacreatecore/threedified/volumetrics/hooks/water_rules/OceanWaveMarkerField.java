@@ -66,7 +66,7 @@ public final class OceanWaveMarkerField {
   private static final byte[] SPIRAL_4M_DZ;
   private static final float[] SPIRAL_4M_DIST;
 
-  private static final float[] COS_LUT = new float[512];
+  public static final float[] COS_LUT = new float[512];
   public static final float[] SIN_LUT = new float[512];
   public static final float RAD_TO_LUT = 512.0f / ((float) (Math.PI * 2.0));
 
@@ -737,6 +737,7 @@ public final class OceanWaveMarkerField {
     return SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f;
   }
 
+
   private static float evalWaveFromTravelDist(float travelDist, float wx, float wz, float t) {
     float a1 = (wx * 0.032f + wz * 0.028f + travelDist * 0.018f) * RAD_TO_LUT;
     float a2 = (wx * 0.024f - wz * 0.035f - travelDist * 0.014f) * RAD_TO_LUT;
@@ -865,6 +866,7 @@ public final class OceanWaveMarkerField {
 
     return evalWaveFromTravelDist(travel1, wx, wz, t);
   }
+
 
   public static float evaluateOceanOrCoastHeightFast(
     int cx, int cz, float wx, float wz, float contourPhase, int waterDepth, float t, float waveAmp

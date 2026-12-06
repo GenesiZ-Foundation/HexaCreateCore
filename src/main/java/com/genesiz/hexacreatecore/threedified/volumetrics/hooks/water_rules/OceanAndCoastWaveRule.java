@@ -59,12 +59,6 @@ public final class OceanAndCoastWaveRule implements WaterWaveRule {
 
   @Override
   public float evaluateHeight(VoxelBrick brick, float wx, float wz, float contourPhase, float timeSeconds) {
-    return evaluateHeightWithDepth(brick, wx, wz, contourPhase, timeSeconds, WaterRuleRegistry.sampleSmoothDepth(brick));
-  }
-
-  public float evaluateHeightWithDepth(
-    VoxelBrick brick, float wx, float wz, float contourPhase, float timeSeconds, float smoothDepth
-  ) {
     float t = timeSeconds * frameWaveSpeed;
     int cx = brick.bx >> 4;
     int cz = brick.bz >> 4;
@@ -83,7 +77,8 @@ public final class OceanAndCoastWaveRule implements WaterWaveRule {
     float orangeBlend = u * u * (3.0f - 2.0f * u);
 
     float shorePhase = ((20.0f - landDist) * 0.42f - t * 1.15f) * OceanWaveMarkerField.RAD_TO_LUT;
-    float depthNorm = Mth.clamp((smoothDepth - 1.0f) * 0.25f, 0.0f, 1.0f);
+    float depth = WaterRuleRegistry.sampleSmoothDepth(brick);
+    float depthNorm = Mth.clamp((depth - 1.0f) * 0.25f, 0.0f, 1.0f);
     float shoreAmp = 0.72f + depthNorm * 0.63f;
     float shoreWave = OceanWaveMarkerField.SIN_LUT[((int) shorePhase) & 511] * shoreAmp + 0.25f;
 
