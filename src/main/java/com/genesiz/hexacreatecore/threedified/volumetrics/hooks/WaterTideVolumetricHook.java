@@ -16,8 +16,6 @@ import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
-import it.unimi.dsi.fastutil.longs.LongSets;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -32,7 +30,6 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
@@ -53,7 +50,6 @@ public final class WaterTideVolumetricHook {
   private static final Set<Long> TRACKED_SECTIONS = ConcurrentHashMap.newKeySet(256);
 
   private static final ThreadLocal<byte[]> TLS_RING_DELTAS = ThreadLocal.withInitial(() -> new byte[256]);
-    private static final ThreadLocal<boolean[]> TLS_RING_USED = ThreadLocal.withInitial(() -> new boolean[256]);
   private static final ThreadLocal<FloatArrayList> TLS_QUAD_SCRATCH = ThreadLocal.withInitial(() -> new FloatArrayList(256));
 
   private static volatile int activeSectionRevision = 1;
@@ -191,14 +187,15 @@ public final class WaterTideVolumetricHook {
       var evictIt = ACTIVE_VANILLA_CHUNKS.entrySet().iterator();
       while (evictIt.hasNext()) {
         var entry = evictIt.next();
-        long key = entry.getKey();
-        int cx = (int) (key >> 32), cz = (int) key;
+        long chunkKey = entry.getKey();
+        int cx = (int) (chunkKey >> 32);
+        int cz = (int) chunkKey;
         if (Math.abs(cx - centerCx) > totalChunkRadius || Math.abs(cz - centerCz) > totalChunkRadius) {
-          if (!FAR_LOD_CHUNKS.remove(key)) {
+          if (!FAR_LOD_CHUNKS.remove(chunkKey)) {
             VOXEL_SIM.removeChunkBricks(cx, cz);
           }
           VOXEL_SIM.invalidateBufferedChunk(cx, cz);
-          for (long sec : entry.getValue().dirtySections) PENDING_DIRTY_SECTIONS.add(sec);
+          for (long secKey : entry.getValue().dirtySections) PENDING_DIRTY_SECTIONS.add(secKey);
           evictIt.remove();
           evictedAny = true;
         }
@@ -211,16 +208,16 @@ public final class WaterTideVolumetricHook {
       activeChunkRadius != lastActiveChunkRadius ||
       totalChunkRadius != lastTotalChunkRadius
     ) {
-      for (int r = 0; r <= totalChunkRadius; r++) {
-        boolean wantFullDetail = activeChunkRadius >= r;
-        for (int dz = -r; dz <= r; dz++) {
-          for (int dx = -r; dx <= r; dx++) {
-            if (Math.abs(dx) != r && Math.abs(dz) != r) continue;
+      for (int ring = 0; ring <= totalChunkRadius; ring++) {
+        boolean wantFullDetail = activeChunkRadius >= ring;
+        for (int dz = -ring; dz <= ring; dz++) {
+          for (int dx = -ring; dx <= ring; dx++) {
+            if (Math.abs(dx) != ring && Math.abs(dz) != ring) continue;
             int cx = centerCx + dx;
             int cz = centerCz + dz;
-            long key = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
-            boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(key);
-            boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(key);
+            long chunkKey = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
+            boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey);
+            boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(chunkKey);
             if (!alreadyScanned || (wantFullDetail == isCurrentlyFar)) {
               enqueueChunkAndNeighbors(cx, cz, false);
             }
@@ -235,103 +232,72 @@ public final class WaterTideVolumetricHook {
 
     int promotedCount = 0;
     int freshScanCount = 0;
-    int batchLimit = 24;
-    int maxFreshScansPerTick = 3;
+    int batchLimit = 64;
+    int maxFreshScansPerTick = 16;
     var chunkSource = level.getChunkSource();
     LongArrayList deferredKeys = null;
 
     while (!PENDING_PROMOTION_QUEUE.isEmpty() && batchLimit > promotedCount) {
-      long key = PENDING_PROMOTION_QUEUE.removeLong(0);
-      PENDING_PROMOTION_SET.remove(key);
+      long chunkKey = PENDING_PROMOTION_QUEUE.removeLong(0);
+      PENDING_PROMOTION_SET.remove(chunkKey);
 
-      int cx = (int) (key >> 32);
-      int cz = (int) key;
+      int cx = (int) (chunkKey >> 32);
+      int cz = (int) chunkKey;
       int distChebyshev = Math.max(Math.abs(cx - centerCx), Math.abs(cz - centerCz));
       if (distChebyshev > totalChunkRadius) {
-        DIRTY_VANILLA_CHUNKS.remove(key);
+        DIRTY_VANILLA_CHUNKS.remove(chunkKey);
         continue;
       }
 
       boolean wantFullDetail = activeChunkRadius >= distChebyshev;
-      boolean isDirty = DIRTY_VANILLA_CHUNKS.contains(key);
-      boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(key);
-      boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(key);
+      boolean isDirty = DIRTY_VANILLA_CHUNKS.contains(chunkKey);
+      boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey);
+      boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(chunkKey);
       boolean needsLodSwitch = alreadyScanned && (wantFullDetail == isCurrentlyFar);
 
       if (!alreadyScanned || isDirty || needsLodSwitch) {
-        WaterTideVoxelSimulator.ChunkScanResult scan = null;
         if (wantFullDetail && !isDirty) {
-          scan = VOXEL_SIM.restoreBufferedChunk(cx, cz);
-          if (scan != null) {
-            FAR_LOD_CHUNKS.remove(key);
+          WaterTideVoxelSimulator.ChunkScanResult restored = VOXEL_SIM.restoreBufferedChunk(cx, cz);
+          if (restored != null) {
+            FAR_LOD_CHUNKS.remove(chunkKey);
+            ACTIVE_VANILLA_CHUNKS.put(chunkKey, restored);
+            for (long secKey : restored.waterSections) {
+              if (TRACKED_SECTIONS.add(secKey)) sectionsChanged = true;
+            }
             promotedCount++;
-          }
-        }
-
-        if (scan == null) {
-          if (freshScanCount >= maxFreshScansPerTick) {
-            if (deferredKeys == null) deferredKeys = new LongArrayList(32);
-            deferredKeys.add(key);
             continue;
           }
-
-          LevelChunk vanillaChunk = chunkSource.getChunkNow(cx, cz);
-          if (vanillaChunk == null) {
-            if (deferredKeys == null) deferredKeys = new LongArrayList(32);
-            deferredKeys.add(key);
-            continue;
-          }
-
-          DIRTY_VANILLA_CHUNKS.remove(key);
-          promotedCount++;
-          freshScanCount++;
-
-          if (wantFullDetail) {
-            long existingMask = OceanWaveMarkerField.getChunkMask(vanillaChunk.getPos().x, vanillaChunk.getPos().z);
-            if ((existingMask & OceanWaveMarkerField.MASK_VALID) == 0L) {
-              OceanWaveMarkerField.registerAndResolveChunk(level, vanillaChunk, false);
-            }
-            scan = VOXEL_SIM.scanVanillaChunk(level, vanillaChunk, dict);
-            FAR_LOD_CHUNKS.remove(key);
-          } else {
-            if (alreadyScanned && !isCurrentlyFar) {
-              VOXEL_SIM.removeChunkBricks(cx, cz);
-            }
-            scan = VOXEL_SIM.scanFarWaterChunk(level, vanillaChunk, dict);
-            FAR_LOD_CHUNKS.add(key);
-          }
-
-          long existingMask = OceanWaveMarkerField.getChunkMask(vanillaChunk.getPos().x, vanillaChunk.getPos().z);
-          boolean hasLandOrShallow = ((existingMask & OceanWaveMarkerField.MASK_VALID) != 0L)
-            ? ((existingMask & OceanWaveMarkerField.MASK_HAS_LAND) != 0L)
-            : (256 > scan.suppressedPacked.length);
-          OceanWaveMarkerField.registerAndResolveChunk(level, vanillaChunk, hasLandOrShallow);
         }
 
-        ACTIVE_VANILLA_CHUNKS.put(key, scan);
-        for (long sec : scan.waterSections) {
-          if (TRACKED_SECTIONS.add(sec)) sectionsChanged = true;
+        if (freshScanCount >= maxFreshScansPerTick) {
+          if (deferredKeys == null) deferredKeys = new LongArrayList(64);
+          deferredKeys.add(chunkKey);
+          continue;
         }
 
-        if (!alreadyScanned || isDirty) {
-          for (long sec : scan.dirtySections) {
-            PENDING_DIRTY_SECTIONS.add(sec);
-            DELAYED_DIRTY_SECTIONS.put(sec, 2);
-          }
+        LevelChunk vanillaChunk = chunkSource.getChunkNow(cx, cz);
+        if (vanillaChunk == null) {
+          if (deferredKeys == null) deferredKeys = new LongArrayList(64);
+          deferredKeys.add(chunkKey);
+          continue;
         }
+
+        promotedCount++;
+        freshScanCount++;
+        promoteSingleLoadedChunk(level, vanillaChunk, chunkKey, cx, cz, wantFullDetail, dict);
       }
     }
 
     if (deferredKeys != null) {
-      for (int i = 0, n = deferredKeys.size(); i != n; i++) {
-        long k = deferredKeys.getLong(i);
-        if (PENDING_PROMOTION_SET.add(k)) PENDING_PROMOTION_QUEUE.add(k);
+      for (int idx = 0, len = deferredKeys.size(); idx != len; idx++) {
+        long defKey = deferredKeys.getLong(idx);
+        if (PENDING_PROMOTION_SET.add(defKey)) PENDING_PROMOTION_QUEUE.add(defKey);
       }
     }
 
     if (evictedAny || promotedCount > 0) rebuildRenderableQuadList();
     if (sectionsChanged) activeSectionRevision++;
-    flushPendingSectionRebuilds(8);
+    flushPendingSectionRebuilds(32);
   }
 
   public static void onFlowFieldUpdated() {
@@ -351,7 +317,7 @@ public final class WaterTideVolumetricHook {
     if (rawTideRadius <= 0.0f || !level.dimensionType().hasSkyLight()) {
       if (!ACTIVE_VANILLA_CHUNKS.isEmpty()) {
         for (var scan : ACTIVE_VANILLA_CHUNKS.values()) {
-          for (long sec : scan.dirtySections) PENDING_DIRTY_SECTIONS.add(sec);
+          for (long secKey : scan.dirtySections) PENDING_DIRTY_SECTIONS.add(secKey);
         }
         clear();
       }
@@ -393,6 +359,8 @@ public final class WaterTideVolumetricHook {
       tickChunkPromotionBatch(level, centerCx, centerCz, activeChunkRadius, totalChunkRadius, dict);
       OceanWaveMarkerField.updateMarkersAround(level, centerCx, centerCz);
       if ((gameTick & 63L) == 0L) OceanWaveMarkerField.flushSaveIfDirty();
+    } else if (!PENDING_PROMOTION_QUEUE.isEmpty()) {
+      tickChunkPromotionBatch(level, centerCx, centerCz, activeChunkRadius, totalChunkRadius, dict);
     }
 
     if (ACTIVE_VANILLA_CHUNKS.isEmpty()) return;
@@ -429,45 +397,45 @@ public final class WaterTideVolumetricHook {
     float maxRingDist = Math.max(128.0f, (float) AmbianceClientSettings.getWaterDetailDistMeters());
     float maxRingDistSq = maxRingDist * maxRingDist;
 
-    for (int c = 0, cn = RENDERABLE_QUAD_CHUNKS.size(); c != cn; c++) {
-      WaterTideVoxelSimulator.ChunkScanResult scan = RENDERABLE_QUAD_CHUNKS.get(c);
-      int[] og = scan.oceanGrid;
-      if (og != null) {
-        int baseX = og[0], baseZ = og[1];
+    for (int chunkIdx = 0, chunkLen = RENDERABLE_QUAD_CHUNKS.size(); chunkIdx != chunkLen; chunkIdx++) {
+      WaterTideVoxelSimulator.ChunkScanResult scan = RENDERABLE_QUAD_CHUNKS.get(chunkIdx);
+      int[] oceanGrid = scan.oceanGrid;
+      if (oceanGrid != null) {
+        int baseX = oceanGrid[0], baseZ = oceanGrid[1];
         float dxChunk = (baseX + 8.0f) - fCamX, dzChunk = (baseZ + 8.0f) - fCamZ;
         if (cullBehind && -24.0f > (dxChunk * lookX + dzChunk * lookZ)) continue;
-        float wy = og[2];
-        int biome = og[3], light = og[4];
+        float waterY = oceanGrid[2];
+        int biome = oceanGrid[3], light = oceanGrid[4];
         boolean inRingRange = deepEnabled && (maxRingDistSq >= (dxChunk * dxChunk + dzChunk * dzChunk));
         if (!inRingRange) {
-          emitFallbackFarQuads(vc, mat, scan, baseX, wy, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+          emitFallbackFarQuads(vc, mat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
           continue;
         }
         if (scan.cachedPhaseStep != phaseStep || scan.cachedOceanQuads == null) {
-          scheduleAsyncOceanQuadsUpdate(scan, og, wy, biome, light, phaseStep, dict);
+          scheduleAsyncOceanQuadsUpdate(scan, oceanGrid, waterY, biome, light, phaseStep, dict);
         }
-        float[] cq = scan.cachedOceanQuads;
-        if (cq == null) {
-          emitFallbackFarQuads(vc, mat, scan, baseX, wy, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+        float[] cachedQuads = scan.cachedOceanQuads;
+        if (cachedQuads == null) {
+          emitFallbackFarQuads(vc, mat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
           continue;
         }
-        for (int i = 0, n = scan.cachedOceanQuadLen; (n - 7) > i; i += 8) {
-          int faceType = Float.floatToRawIntBits(cq[i + 7]);
-          int col = Float.floatToRawIntBits(cq[i + 6]);
-          float x0 = cq[i] - fCamX, y0 = cq[i + 1] - fCamY, z0 = cq[i + 2] - fCamZ;
-          float x1 = cq[i + 3] - fCamX, y1 = cq[i + 4] - fCamY, z1 = cq[i + 5] - fCamZ;
-          if (faceType == 0) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z1, x0, y0, z1, x0, y0, z0, x1, y0, z0, col);
-          else if (faceType == 1) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z1, x0, y0, z0, x0, y1, z0, x0, y1, z1, col);
-          else if (faceType == 2) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, col);
-          else if (faceType == 3) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, col);
-          else UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, col);
+        for (int idx = 0, len = scan.cachedOceanQuadLen; (len - 7) > idx; idx += 8) {
+          int faceType = Float.floatToRawIntBits(cachedQuads[idx + 7]);
+          int color = Float.floatToRawIntBits(cachedQuads[idx + 6]);
+          float x0 = cachedQuads[idx] - fCamX, y0 = cachedQuads[idx + 1] - fCamY, z0 = cachedQuads[idx + 2] - fCamZ;
+          float x1 = cachedQuads[idx + 3] - fCamX, y1 = cachedQuads[idx + 4] - fCamY, z1 = cachedQuads[idx + 5] - fCamZ;
+          if (faceType == 0) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z1, x0, y0, z1, x0, y0, z0, x1, y0, z0, color);
+          else if (faceType == 1) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z1, x0, y0, z0, x0, y1, z0, x0, y1, z1, color);
+          else if (faceType == 2) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, color);
+          else if (faceType == 3) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, color);
+          else UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, color);
         }
         continue;
       }
       emitFallbackFarQuads(vc, mat, scan, 0, 0.0f, 0, 0, 0, fCamX, fCamY, fCamZ, dict);
     }
     OceanWaveMarkerField.renderDebugMarkers(vc, mat, level, camPos.x, camPos.y, camPos.z);
-    if (bufferSource instanceof MultiBufferSource.BufferSource bs) bs.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
+    if (bufferSource instanceof MultiBufferSource.BufferSource bufSrc) bufSrc.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
   }
@@ -719,5 +687,97 @@ public final class WaterTideVolumetricHook {
     float h = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(cx, cz, wx + 0.5f, wz + 0.5f, 1.0f, 5, t, waveAmp);
     return (h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0));
   }
+
+
+  public static void onChunkLoaded(ClientLevel level, LevelChunk chunk) {
+    if (level == null || chunk == null || level != cachedLevel) return;
+    if (AmbianceClientSettings.getTideRadius() <= 0.0f || !level.dimensionType().hasSkyLight()) return;
+
+    int cx = chunk.getPos().x;
+    int cz = chunk.getPos().z;
+    long chunkKey = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
+    if (ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey) && !DIRTY_VANILLA_CHUNKS.contains(chunkKey)) return;
+
+    Minecraft mc = Minecraft.getInstance();
+    int centerCx = (mc.cameraEntity != null) ? (Mth.floor(mc.cameraEntity.getX()) >> 4) : lastCenterCx;
+    int centerCz = (mc.cameraEntity != null) ? (Mth.floor(mc.cameraEntity.getZ()) >> 4) : lastCenterCz;
+    if (centerCx == Integer.MIN_VALUE) return;
+
+    int renderDist = mc.options.getEffectiveRenderDistance();
+    int activeRadius = Math.min(8, renderDist);
+    int totalRadius = Math.max(activeRadius, renderDist);
+    int distChebyshev = Math.max(Math.abs(cx - centerCx), Math.abs(cz - centerCz));
+    if (distChebyshev > totalRadius) return;
+
+    WaterTideVolumetricDictionary dict = WaterTideVolumetricDictionary.INSTANCE;
+    boolean wantFullDetail = activeRadius >= distChebyshev;
+    promoteSingleLoadedChunk(level, chunk, chunkKey, cx, cz, wantFullDetail, dict);
+    rebuildRenderableQuadList();
+    flushPendingSectionRebuilds(32);
+  }
+
+  private static boolean promoteSingleLoadedChunk(
+    ClientLevel level, LevelChunk vanillaChunk, long chunkKey, int cx, int cz,
+    boolean wantFullDetail, WaterTideVolumetricDictionary dict
+  ) {
+    boolean isDirty = DIRTY_VANILLA_CHUNKS.remove(chunkKey);
+    boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey);
+    boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(chunkKey);
+
+    WaterTideVoxelSimulator.ChunkScanResult scan = null;
+    if (wantFullDetail && !isDirty) {
+      scan = VOXEL_SIM.restoreBufferedChunk(cx, cz);
+      if (scan != null) {
+        FAR_LOD_CHUNKS.remove(chunkKey);
+      }
+    }
+
+    if (scan == null) {
+      if (wantFullDetail) {
+        long existingMask = OceanWaveMarkerField.getChunkMask(cx, cz);
+        if ((existingMask & OceanWaveMarkerField.MASK_VALID) == 0L) {
+          OceanWaveMarkerField.registerAndResolveChunk(level, vanillaChunk, false);
+        }
+        scan = VOXEL_SIM.scanVanillaChunk(level, vanillaChunk, dict);
+        FAR_LOD_CHUNKS.remove(chunkKey);
+      } else {
+        if (alreadyScanned && !isCurrentlyFar) {
+          VOXEL_SIM.removeChunkBricks(cx, cz);
+        }
+        scan = VOXEL_SIM.scanFarWaterChunk(level, vanillaChunk, dict);
+        FAR_LOD_CHUNKS.add(chunkKey);
+        if (scan.oceanGrid != null && OceanAndCoastWaveRule.frameDeepEnabled) {
+          int[] oceanGrid = scan.oceanGrid;
+          int phaseStep = Math.round(lastFrameTimeSeconds * 10.0f);
+          updateCachedOceanQuadsAsync(
+            scan, oceanGrid, oceanGrid[2], oceanGrid[3], oceanGrid[4],
+            phaseStep * 0.1f, OceanAndCoastWaveRule.frameWaveSpeed, OceanAndCoastWaveRule.frameWaveAmp, dict
+          );
+          scan.cachedPhaseStep = phaseStep;
+        }
+      }
+
+      long existingMask = OceanWaveMarkerField.getChunkMask(cx, cz);
+      boolean hasLandOrShallow = ((existingMask & OceanWaveMarkerField.MASK_VALID) != 0L)
+        ? ((existingMask & OceanWaveMarkerField.MASK_HAS_LAND) != 0L)
+        : (256 > scan.suppressedPacked.length);
+      OceanWaveMarkerField.registerAndResolveChunk(level, vanillaChunk, hasLandOrShallow);
+    }
+
+    ACTIVE_VANILLA_CHUNKS.put(chunkKey, scan);
+    boolean sectionsChanged = false;
+    for (long secKey : scan.waterSections) {
+      if (TRACKED_SECTIONS.add(secKey)) sectionsChanged = true;
+    }
+    if (sectionsChanged) activeSectionRevision++;
+
+    if (!alreadyScanned || isDirty) {
+      for (long secKey : scan.dirtySections) {
+        PENDING_DIRTY_SECTIONS.add(secKey);
+      }
+    }
+    return true;
+  }
+
 
 }

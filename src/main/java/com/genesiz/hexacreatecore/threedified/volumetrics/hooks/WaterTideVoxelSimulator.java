@@ -7,7 +7,6 @@ import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.Wate
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterTopologyAnalyzer;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterWaveRule;
 import com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine;
-import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
@@ -88,10 +87,6 @@ public final class WaterTideVoxelSimulator {
 
   private static boolean frameDeepEnabled = true;
   private static int frameWaveStep = 0;
-
-
-  private final java.util.concurrent.ConcurrentHashMap<Long, BufferedChunkData> asyncReadyBuffer = new java.util.concurrent.ConcurrentHashMap<>(512);
-  private final LongOpenHashSet asyncScanInFlight = new LongOpenHashSet(256);
 
 
   private static final class EntityWakeState {
@@ -374,6 +369,7 @@ public final class WaterTideVoxelSimulator {
     bricksByChunk.put(cKey, chunkList);
     neighborsDirty = true;
     lastAsyncWaveTick = Long.MIN_VALUE;
+    primeBatchQuadsImmediate(cx, cz, null, WaterTideVolumetricDictionary.INSTANCE);
     return cached.scan;
   }
 
@@ -529,7 +525,7 @@ public final class WaterTideVoxelSimulator {
             createBrick(level, baseX + lx, targetWy, wz, 14, SCRATCH_BIOME[cell], SCRATCH_LIGHT[cell], false, false, false, 6);
           }
         }
-        neighborsDirty = true;
+        primeBatchQuadsImmediate(cpos.x, cpos.z, level, dict);
         int sy = targetWy >> 4;
         long[] waterSecs = new long[] { SectionPos.asLong(cpos.x, sy, cpos.z) };
         long[] dirtySecs = build3x3x3Sections(cpos.x, sy, cpos.z);
@@ -600,7 +596,7 @@ public final class WaterTideVoxelSimulator {
     }
 
     buildCoastalAndSwashBricks(level, chunk, cKey, baseX, baseZ, seaY, seaFloorScan, offX, offZ, minY, maxY);
-    neighborsDirty = true;
+    primeBatchQuadsImmediate(cpos.x, cpos.z, level, dict);
     ChunkScanResult res = new ChunkScanResult(
       Arrays.copyOf(suppBuf, suppCount), SCRATCH_WATER_SECS.toLongArray(), SCRATCH_DIRTY_SECS.toLongArray(),
       minY, maxY, null, null, null, null, null
@@ -2892,4 +2888,31 @@ public final class WaterTideVoxelSimulator {
       return (flags & (FLAG_AIR | FLAG_SWASH)) == 0 && wakeField == null && awakeTimer == 0 && (above == null || above.isAirBrick() || above.isEmpty());
     }
   }
+
+
+  private void primeBatchQuadsImmediate(int cx, int cz, ClientLevel level, WaterTideVolumetricDictionary dict) {
+    ChunkRenderBatch batch = chunkBatches.get((((long) cx) << 32) ^ (cz & 0xFFFFFFFFL));
+    if (batch == null || batch.activeWaterCount == 0) return;
+
+    if (!dirtyTopologyBricks.isEmpty()) {
+      WaterTopologyAnalyzer.analyze(level, dirtyTopologyBricks, brickMap);
+      dirtyTopologyBricks.clear();
+      neighborsDirty = false;
+    }
+
+    syncBatchMetadata(batch);
+    if (batch.northBatch != null && batch.northBatch.metadataDirty) syncBatchMetadata(batch.northBatch);
+    if (batch.southBatch != null && batch.southBatch.metadataDirty) syncBatchMetadata(batch.southBatch);
+    if (batch.westBatch  != null && batch.westBatch.metadataDirty)  syncBatchMetadata(batch.westBatch);
+    if (batch.eastBatch  != null && batch.eastBatch.metadataDirty)  syncBatchMetadata(batch.eastBatch);
+
+    float waveTime = (Float.isNaN(lastTime) ? 0.0f : lastTime);
+    com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.syncFrameSettings();
+    boolean deepEnabled = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameDeepEnabled;
+    float waveSpeed = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameWaveSpeed;
+    float waveAmp = com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule.frameWaveAmp;
+
+    buildChunkQuadsAsync(batch, waveTime, waveSpeed, waveAmp, deepEnabled, dict);
+  }
+
 }
