@@ -484,7 +484,6 @@ public final class WaterTideVoxelSimulator {
     batch.metadataDirty = false;
   }
 
-
   public ChunkScanResult scanVanillaChunk(ClientLevel level, LevelChunk chunk, WaterTideVolumetricDictionary dict) {
     ChunkPos chunkPos = chunk.getPos();
     long chunkKey = (((long) chunkPos.x) << 32) ^ (chunkPos.z & 0xFFFFFFFFL);
