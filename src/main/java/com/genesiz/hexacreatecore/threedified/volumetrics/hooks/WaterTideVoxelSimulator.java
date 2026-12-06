@@ -7,11 +7,11 @@ import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.Wate
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterTopologyAnalyzer;
 import com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.WaterWaveRule;
 import com.genesiz.hexacreatecore.threedified.volumetrics.renderers.UnifiedVolumetricEngine;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import it.unimi.dsi.fastutil.floats.FloatArrayList;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
@@ -299,7 +299,6 @@ public final class WaterTideVoxelSimulator {
     neighborsDirty = false;
   }
 
-
   public void invalidateBufferedChunk(int cx, int cz) {
     long cKey = (((long) cx) << 32) ^ (cz & 0xFFFFFFFFL);
     BufferedChunkData removed = chunkBrickBuffer.remove(cKey);
@@ -431,6 +430,51 @@ public final class WaterTideVoxelSimulator {
   private VoxelBrick getBrick(int bx, int by, int bz) {
     return brickMap.get(BlockPos.asLong(bx, by, bz));
   }
+
+  private void syncBatchMetadata(ChunkRenderBatch batch) {
+    ChunkRenderBatch nbN = chunkBatches.get((((long) batch.cx) << 32) ^ ((batch.cz - 1) & 0xFFFFFFFFL));
+    ChunkRenderBatch nbS = chunkBatches.get((((long) batch.cx) << 32) ^ ((batch.cz + 1) & 0xFFFFFFFFL));
+    ChunkRenderBatch nbW = chunkBatches.get((((long) (batch.cx - 1)) << 32) ^ (batch.cz & 0xFFFFFFFFL));
+    ChunkRenderBatch nbE = chunkBatches.get((((long) (batch.cx + 1)) << 32) ^ (batch.cz & 0xFFFFFFFFL));
+    batch.northBatch = nbN; if (nbN != null) nbN.southBatch = batch;
+    batch.southBatch = nbS; if (nbS != null) nbS.northBatch = batch;
+    batch.westBatch  = nbW; if (nbW != null) nbW.eastBatch  = batch;
+    batch.eastBatch  = nbE; if (nbE != null) nbE.westBatch  = batch;
+
+    long hw0 = 0L, hw1 = 0L, hw2 = 0L, hw3 = 0L;
+    long or0 = 0L, or1 = 0L, or2 = 0L, or3 = 0L;
+    int firstBiome = Integer.MIN_VALUE, firstLight = Integer.MIN_VALUE;
+    boolean uniformBL = true;
+    for (int i = 0; 256 != i; i++) {
+      VoxelBrick b = batch.surfaceBricks[i];
+      if (b == null || (b.flags & VoxelBrick.FLAG_EMPTY) != 0) continue;
+      int w = i >>> 6;
+      long bit = 1L << (i & 63);
+      if (w == 0) hw0 |= bit; else if (w == 1) hw1 |= bit; else if (w == 2) hw2 |= bit; else hw3 |= bit;
+
+      int bRgb = b.biomeRgb;
+      int pLight = b.packedLight;
+      if (firstBiome == Integer.MIN_VALUE) {
+        firstBiome = bRgb;
+        firstLight = pLight;
+      } else if (bRgb != firstBiome || pLight != firstLight) {
+        uniformBL = false;
+      }
+      batch.cellBiome[i] = bRgb;
+      batch.cellLight[i] = pLight;
+      batch.cellBasePhase[i] = b.baseTidePhase;
+      batch.cellDepth[i] = b.waterDepth;
+      if (b.activeRule instanceof com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule) {
+        if (w == 0) or0 |= bit; else if (w == 1) or1 |= bit; else if (w == 2) or2 |= bit; else or3 |= bit;
+      }
+    }
+    batch.hasWater0 = hw0; batch.hasWater1 = hw1; batch.hasWater2 = hw2; batch.hasWater3 = hw3;
+    batch.oceanRule0 = or0; batch.oceanRule1 = or1; batch.oceanRule2 = or2; batch.oceanRule3 = or3;
+    batch.isUniformBiomeLight = uniformBL && (firstBiome != Integer.MIN_VALUE);
+    batch.batchColorEpoch = -1;
+    batch.metadataDirty = false;
+  }
+
 
   public ChunkScanResult scanVanillaChunk(ClientLevel level, LevelChunk chunk, WaterTideVolumetricDictionary dict) {
     ChunkPos cpos = chunk.getPos();
@@ -1004,6 +1048,7 @@ public final class WaterTideVoxelSimulator {
     }
   }
 
+
   private void emitBatchHoleBricks(
     VertexConsumer vc, Matrix4f mat, VoxelBrick[] surfaceBricks, long mask, int baseCell,
     float fCamX, float fCamY, float fCamZ, int epoch, int renderStamp, WaterTideVolumetricDictionary dict
@@ -1028,36 +1073,9 @@ public final class WaterTideVoxelSimulator {
     for (int bIdx = 0, bCount = batchList.size(); bIdx != bCount; bIdx++) {
       ChunkRenderBatch batch = batchList.get(bIdx);
       if (batch.activeWaterCount == 0) continue;
-      if (batch.metadataDirty) {
-        ChunkRenderBatch nbN = chunkBatches.get((((long) batch.cx) << 32) ^ ((batch.cz - 1) & 0xFFFFFFFFL));
-        ChunkRenderBatch nbS = chunkBatches.get((((long) batch.cx) << 32) ^ ((batch.cz + 1) & 0xFFFFFFFFL));
-        ChunkRenderBatch nbW = chunkBatches.get((((long) (batch.cx - 1)) << 32) ^ (batch.cz & 0xFFFFFFFFL));
-        ChunkRenderBatch nbE = chunkBatches.get((((long) (batch.cx + 1)) << 32) ^ (batch.cz & 0xFFFFFFFFL));
-        batch.northBatch = nbN; if (nbN != null) nbN.southBatch = batch;
-        batch.southBatch = nbS; if (nbS != null) nbS.northBatch = batch;
-        batch.westBatch  = nbW; if (nbW != null) nbW.eastBatch  = batch;
-        batch.eastBatch  = nbE; if (nbE != null) nbE.westBatch  = batch;
 
-        long hw0 = 0L, hw1 = 0L, hw2 = 0L, hw3 = 0L;
-        long or0 = 0L, or1 = 0L, or2 = 0L, or3 = 0L;
-        for (int i = 0; 256 != i; i++) {
-          VoxelBrick b = batch.surfaceBricks[i];
-          if (b == null || (b.flags & VoxelBrick.FLAG_EMPTY) != 0) continue;
-          int w = i >>> 6;
-          long bit = 1L << (i & 63);
-          if (w == 0) hw0 |= bit; else if (w == 1) hw1 |= bit; else if (w == 2) hw2 |= bit; else hw3 |= bit;
-
-          batch.cellBiome[i] = b.biomeRgb;
-          batch.cellLight[i] = b.packedLight;
-          batch.cellBasePhase[i] = b.baseTidePhase;
-          batch.cellDepth[i] = b.waterDepth;
-          if (b.activeRule instanceof com.genesiz.hexacreatecore.threedified.volumetrics.hooks.water_rules.OceanAndCoastWaveRule) {
-            if (w == 0) or0 |= bit; else if (w == 1) or1 |= bit; else if (w == 2) or2 |= bit; else or3 |= bit;
-          }
-        }
-        batch.hasWater0 = hw0; batch.hasWater1 = hw1; batch.hasWater2 = hw2; batch.hasWater3 = hw3;
-        batch.oceanRule0 = or0; batch.oceanRule1 = or1; batch.oceanRule2 = or2; batch.oceanRule3 = or3;
-        batch.metadataDirty = false;
+      if (batch.metadataDirty) { 
+        syncBatchMetadata(batch);
       } else if (!updateOuterRing && batch.frontQuadLen > 0) {
         int dist = Math.max(Math.abs(batch.cx - centerCx), Math.abs(batch.cz - centerCz));
         if (dist > 3) continue;
@@ -1118,16 +1136,61 @@ public final class WaterTideVoxelSimulator {
       evalBatchWordWaves(batch, batch.hasWater2, batch.oceanRule2, 128, baseX, baseZ, timeSeconds, t, waveAmp, deltas, tints);
       evalBatchWordWaves(batch, batch.hasWater3, batch.oceanRule3, 192, baseX, baseZ, timeSeconds, t, waveAmp, deltas, tints);
     }
-    long used0 = 0L, used1 = 0L, used2 = 0L, used3 = 0L;
-    long hm0 = 0L, hm1 = 0L, hm2 = 0L, hm3 = 0L;
+
+    int epoch = dict.getLightingEpoch();
+    if (batch.isUniformBiomeLight && batch.batchColorEpoch != epoch) {
+      int b0 = batch.cellBiome[0], l0 = batch.cellLight[0];
+      batch.cachedColBody = dict.sampleVoxelColorFast(b0, l0, 256, 0, 184);
+      batch.cachedColRise = dict.sampleVoxelColorFast(b0, l0, 286, 12, 188);
+      batch.cachedColSink = dict.sampleVoxelColorFast(b0, l0, 224, 0, 178);
+      batch.cachedColTint = dict.sampleVoxelColorFast(b0, l0, 272, 8, 188);
+      batch.cachedColSide = dict.sampleVoxelColorFast(b0, l0, 218, 0, 168);
+      batch.batchColorEpoch = epoch;
+    }
+
     float[] out = batch.backQuads;
     int outLen = 0;
     float wxBase = batch.cx << 4;
     float wzBase = batch.cz << 4;
     float wyBase = batch.baseY;
 
-    int cachedBiome = Integer.MIN_VALUE, cachedLight = Integer.MIN_VALUE;
-    int colBody = 0, colRise = 0, colSink = 0, colTint = 0, sideCol = 0;
+    if (batch.activeWaterCount == 256 && batch.isUniformBiomeLight) {
+      int firstD = deltas[0];
+      boolean uniform = (tints[0] == 0);
+      if (uniform) {
+        for (int i = 0; 256 != i; i++) {
+          VoxelBrick sb = batch.surfaceBricks[i];
+          if (deltas[i] != firstD || tints[i] != 0 || (sb != null && !sb.canFastRender())) {
+            uniform = false;
+            break;
+          }
+        }
+      }
+      if (uniform) {
+        int topCol = (firstD > 0) ? batch.cachedColRise : ((0 > firstD) ? batch.cachedColSink : batch.cachedColBody);
+        float yTop = wyBase + (15 + firstD) * VOXEL_STEP;
+        out[outLen++] = wxBase; out[outLen++] = yTop; out[outLen++] = wzBase;
+        out[outLen++] = wxBase + 16.0f; out[outLen++] = yTop; out[outLen++] = wzBase + 16.0f;
+        out[outLen++] = Float.intBitsToFloat(topCol); out[outLen++] = 0.0f;
+        if (firstD > -1) {
+          outLen = emitBatchSideFaces(batch, deltas, firstD, 0, 0, 16, 16, wxBase, wzBase, wxBase + 16.0f, wzBase + 16.0f, wyBase, yTop, batch.cachedColSide, deepEnabled, t, waveAmp, out, outLen);
+        }
+        float[] prevFront = batch.frontQuads;
+        batch.backDeltas = batch.frontDeltas;
+        batch.frontDeltas = deltas;
+        batch.backQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[1024];
+        batch.holeMask0 = 0L; batch.holeMask1 = 0L; batch.holeMask2 = 0L; batch.holeMask3 = 0L;
+        batch.frontQuads = out;
+        batch.frontQuadLen = outLen;
+        return;
+      }
+    }
+
+    long used0 = 0L, used1 = 0L, used2 = 0L, used3 = 0L;
+    long hm0 = 0L, hm1 = 0L, hm2 = 0L, hm3 = 0L;
+    int cachedBiome = batch.isUniformBiomeLight ? batch.cellBiome[0] : Integer.MIN_VALUE;
+    int cachedLight = batch.isUniformBiomeLight ? batch.cellLight[0] : Integer.MIN_VALUE;
+    int colBody = batch.cachedColBody, colRise = batch.cachedColRise, colSink = batch.cachedColSink, colTint = batch.cachedColTint, sideCol = batch.cachedColSide;
 
     for (int lz = 0; 16 != lz; lz++) {
       int rBase = lz << 4;
@@ -1144,11 +1207,7 @@ public final class WaterTideVoxelSimulator {
         long uWord = (wIdx == 0) ? used0 : ((wIdx == 1) ? used1 : ((wIdx == 2) ? used2 : used3));
         if ((uWord & bit) != 0L) continue;
 
-        int delta = deltas[idx];
-        int tint = tints[idx];
-        int biome = batch.cellBiome[idx];
-        int light = batch.cellLight[idx];
-
+        int delta = deltas[idx], tint = tints[idx], biome = batch.cellBiome[idx], light = batch.cellLight[idx];
         int w = 1;
         while (16 > (lx + w)) {
           int nIdx = idx + w;
@@ -1186,8 +1245,7 @@ public final class WaterTideVoxelSimulator {
         }
 
         if (biome != cachedBiome || light != cachedLight) {
-          cachedBiome = biome;
-          cachedLight = light;
+          cachedBiome = biome; cachedLight = light;
           colBody = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
           colRise = dict.sampleVoxelColorFast(biome, light, 286, 12, 188);
           colSink = dict.sampleVoxelColorFast(biome, light, 224, 0, 178);
@@ -1198,12 +1256,10 @@ public final class WaterTideVoxelSimulator {
         int topCol = (delta > 0) ? colRise : ((0 > delta) ? colSink : ((tint == 2) ? colTint : colBody));
         float x0 = wxBase + lx, z0 = wzBase + lz, x1 = x0 + w, z1 = z0 + d;
         float yTop = wyBase + (15 + delta) * VOXEL_STEP;
-
         if ((outLen + 160) > out.length) out = Arrays.copyOf(out, out.length * 2);
         out[outLen++] = x0; out[outLen++] = yTop; out[outLen++] = z0;
         out[outLen++] = x1; out[outLen++] = yTop; out[outLen++] = z1;
         out[outLen++] = Float.intBitsToFloat(topCol); out[outLen++] = 0.0f;
-
         if (-1 >= delta) continue;
         outLen = emitBatchSideFaces(batch, deltas, delta, lx, lz, w, d, x0, z0, x1, z1, wyBase, yTop, sideCol, deepEnabled, t, waveAmp, out, outLen);
         if ((outLen + 160) > out.length) out = Arrays.copyOf(out, out.length * 2);
@@ -1211,14 +1267,10 @@ public final class WaterTideVoxelSimulator {
     }
 
     float[] prevFront = batch.frontQuads;
-    byte[] prevDeltas = batch.frontDeltas;
-    batch.backDeltas = prevDeltas;
+    batch.backDeltas = batch.frontDeltas;
     batch.frontDeltas = deltas;
     batch.backQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[Math.max(outLen, 1024)];
-    batch.holeMask0 = hm0;
-    batch.holeMask1 = hm1;
-    batch.holeMask2 = hm2;
-    batch.holeMask3 = hm3;
+    batch.holeMask0 = hm0; batch.holeMask1 = hm1; batch.holeMask2 = hm2; batch.holeMask3 = hm3;
     batch.frontQuads = out;
     batch.frontQuadLen = outLen;
   }
@@ -2567,6 +2619,15 @@ public final class WaterTideVoxelSimulator {
     volatile long holeMask0 = 0L, holeMask1 = 0L, holeMask2 = 0L, holeMask3 = 0L;
     float[] backQuads = new float[1024];
 
+    boolean isUniformBiomeLight = false;
+    int batchColorEpoch = -1;
+    int cachedColBody = 0;
+    int cachedColRise = 0;
+    int cachedColSink = 0;
+    int cachedColTint = 0;
+    int cachedColSide = 0;
+
+
     ChunkRenderBatch(int cx, int cz) {
       this.cx = cx;
       this.cz = cz;
@@ -2832,5 +2893,3 @@ public final class WaterTideVoxelSimulator {
     }
   }
 }
-
-
