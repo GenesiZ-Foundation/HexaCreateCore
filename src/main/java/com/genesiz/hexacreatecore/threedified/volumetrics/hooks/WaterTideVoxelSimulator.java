@@ -14,7 +14,9 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
+import net.minecraft.client.renderer.ItemBlockRenderTypes;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.client.renderer.RenderType;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -69,6 +71,7 @@ public final class WaterTideVoxelSimulator {
 
   private static final LongOpenHashSet SCRATCH_WATER_SECS = new LongOpenHashSet(8);
   private static final LongOpenHashSet SCRATCH_DIRTY_SECS = new LongOpenHashSet(32);
+  private static final LongOpenHashSet SCRATCH_TRANSLUCENT_SECS = new LongOpenHashSet(8);
 
 
   private int renderEpoch = 1;
@@ -552,6 +555,7 @@ public final class WaterTideVoxelSimulator {
     suppCount = 0;
     SCRATCH_WATER_SECS.clear();
     SCRATCH_DIRTY_SECS.clear();
+    SCRATCH_TRANSLUCENT_SECS.clear();
     Arrays.fill(SCRATCH_WATER_Y, Integer.MIN_VALUE);
     float minY = Float.POSITIVE_INFINITY, maxY = Float.NEGATIVE_INFINITY;
     int[] offsetX = { 0, 0, -1, 1 }, offsetZ = { -1, 1, 0, 0 };
@@ -594,6 +598,9 @@ public final class WaterTideVoxelSimulator {
             }
             break;
           }
+          if (ItemBlockRenderTypes.getChunkRenderType(state) == RenderType.translucent()) {
+            SCRATCH_TRANSLUCENT_SECS.add(SectionPos.asLong(worldX >> 4, worldY >> 4, worldZ >> 4));
+          }
           if (state.is(BlockTags.LEAVES) || state.is(BlockTags.LOGS) || state.is(BlockTags.REPLACEABLE_BY_TREES)) continue;
           break;
         }
@@ -606,6 +613,7 @@ public final class WaterTideVoxelSimulator {
       return emptyRes;
     }
 
+    SCRATCH_WATER_SECS.removeAll(SCRATCH_TRANSLUCENT_SECS);
     buildCoastalAndSwashBricks(level, chunk, chunkKey, baseX, baseZ, seaY, seaFloorScan, offsetX, offsetZ, minY, maxY);
     primeBatchQuadsImmediate(chunkPos.x, chunkPos.z, level, dict);
     ChunkScanResult scanRes = new ChunkScanResult(
