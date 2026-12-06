@@ -1946,12 +1946,12 @@ public final class WaterTideVoxelSimulator {
 
 
   public static void updateSmoothBeachSwash(VoxelBrick brick, float timeSeconds) {
-    if (!brick.isBeachSwash()) return;
+    if ((brick.flags & VoxelBrick.FLAG_SWASH) == 0) return;
     brick.ensureDetailArrays();
 
-    VoxelBrick waterAdj = (brick.north != null && !brick.north.isAirBrick() && !brick.north.isBeachSwash()) ? brick.north
-                        : (brick.south != null && !brick.south.isAirBrick() && !brick.south.isBeachSwash()) ? brick.south
-                        : (brick.east  != null && !brick.east.isAirBrick()  && !brick.east.isBeachSwash())  ? brick.east : brick.west;
+    VoxelBrick waterAdj = (brick.north != null && (brick.north.flags & (VoxelBrick.FLAG_AIR | VoxelBrick.FLAG_SWASH)) == 0) ? brick.north
+                        : (brick.south != null && (brick.south.flags & (VoxelBrick.FLAG_AIR | VoxelBrick.FLAG_SWASH)) == 0) ? brick.south
+                        : (brick.east  != null && (brick.east.flags  & (VoxelBrick.FLAG_AIR | VoxelBrick.FLAG_SWASH)) == 0) ? brick.east : brick.west;
     if (waterAdj != null) {
       WaterWaveRule adjRule = (waterAdj.activeRule != null) ? waterAdj.activeRule : WaterRuleRegistry.resolve(waterAdj);
       if (!adjRule.allowsBeachSwash(waterAdj)) {
@@ -1976,10 +1976,28 @@ public final class WaterTideVoxelSimulator {
     }
 
     VoxelBrick sampleBrick = (waterAdj != null) ? waterAdj : brick;
+    float bx0 = brick.bx + 0.03125f, bx1 = brick.bx + 0.96875f;
+    float bz0 = brick.bz + 0.03125f, bz1 = brick.bz + 0.96875f;
+    float dirX = brick.shoreDirX, dirZ = brick.shoreDirZ;
+    float baseInland = brick.swashDepth - 0.5f;
+
+    float d00 = Math.max(0.0f, baseInland - (-0.46875f * dirX - 0.46875f * dirZ));
+    float d10 = Math.max(0.0f, baseInland - ( 0.46875f * dirX - 0.46875f * dirZ));
+    float d01 = Math.max(0.0f, baseInland - (-0.46875f * dirX + 0.46875f * dirZ));
+    float d11 = Math.max(0.0f, baseInland - ( 0.46875f * dirX + 0.46875f * dirZ));
+
+    float h00 = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, bx0, bz0, -d00 * 0.78f, timeSeconds);
+    float h10 = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, bx1, bz0, -d10 * 0.78f, timeSeconds);
+    float h01 = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, bx0, bz1, -d01 * 0.78f, timeSeconds);
+    float h11 = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, bx1, bz1, -d11 * 0.78f, timeSeconds);
+
+    float maxSwashF = (float) maxSwash;
     boolean anyActive = false;
     for (int z = 0; z != 16; z++) {
-      float wz = brick.bz + (z + 0.5f) * VOXEL_STEP;
+      float tz = z * (1.0f / 15.0f);
       float fz = ((z + 0.5f) * VOXEL_STEP) - 0.5f;
+      float hTop = h00 + (h10 - h00) * tz;
+      float hBot = h01 + (h11 - h01) * tz;
       int rowIdx = rBase + z;
       int rowBits = 0, rowT1 = 0, rowT2 = 0;
 
@@ -1987,13 +2005,12 @@ public final class WaterTideVoxelSimulator {
         int bit = 1 << x;
         if ((brick.solid[rowIdx] & bit) != 0) continue;
 
-        float wx = brick.bx + (x + 0.5f) * VOXEL_STEP;
+        float tx = x * (1.0f / 15.0f);
         float fx = ((x + 0.5f) * VOXEL_STEP) - 0.5f;
+        float inlandDist = Math.max(0.0f, baseInland - (fx * dirX + fz * dirZ));
+        float waveH = hTop + (hBot - hTop) * tx;
 
-        float inlandDist = Math.max(0.0f, (brick.swashDepth - 0.5f) - (fx * brick.shoreDirX + fz * brick.shoreDirZ));
-        float waveH = WaterRuleRegistry.evaluateBlendedHeight(sampleBrick, wx, wz, -inlandDist * 0.78f, timeSeconds);
-
-        float runUp = Math.min((float) maxSwash, 0.12f + Math.max(0.0f, waveH + 0.55f) * 0.52f);
+        float runUp = Math.min(maxSwashF, 0.12f + Math.max(0.0f, waveH + 0.55f) * 0.52f);
         float margin = runUp - inlandDist;
         if (margin > 0.0f) {
           anyActive = true;

@@ -67,8 +67,9 @@ public final class OceanWaveMarkerField {
   private static final float[] SPIRAL_4M_DIST;
 
   private static final float[] COS_LUT = new float[512];
-  private static final float[] SIN_LUT = new float[512];
-  private static final float RAD_TO_LUT = 512.0f / ((float) (Math.PI * 2.0));
+  public static final float[] SIN_LUT = new float[512];
+  public static final float RAD_TO_LUT = 512.0f / ((float) (Math.PI * 2.0));
+
 
   public static final int MARKER_SPACING = 300;
   public static final float LANDMASS_BUFFER_BLOCKS = 20.0f;
@@ -715,8 +716,8 @@ public final class OceanWaveMarkerField {
   private static float evalChunkFlowWave(int cx, int cz, float wx, float wz, float t) {
     long mask = LOCKED_CHUNK_MASKS.get(packChunk(cx, cz));
     if ((mask & MASK_VALID) == 0L || (mask & MASK_OCEAN_REACHABLE) == 0L) {
-      float fallbackPhase = (wx * 0.7071f + wz * 0.7071f) * 0.25f - t * 1.15f;
-      return Mth.sin(fallbackPhase) * 1.60f + 0.28f;
+      float fallbackPhase = ((wx * 0.7071f + wz * 0.7071f) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+      return SIN_LUT[((int) fallbackPhase) & 511] * 1.60f + 0.28f;
     }
 
     float dirX = unpackDirX(mask);
@@ -729,12 +730,12 @@ public final class OceanWaveMarkerField {
     float perp = -localX * dirZ + localZ * dirX;
 
     float travelDist = baseDist + along;
-    float organicWarp = Mth.sin(perp * 0.045f + travelDist * 0.02f) * 1.35f
-    + Mth.cos(perp * 0.028f - travelDist * 0.015f) * 0.90f;
-    float phase = (travelDist + organicWarp) * 0.25f - t * 1.15f;
-    return Mth.sin(phase) * 1.60f + 0.28f;
+    float a1 = (perp * 0.045f + travelDist * 0.02f) * RAD_TO_LUT;
+    float a2 = (perp * 0.028f - travelDist * 0.015f) * RAD_TO_LUT;
+    float organicWarp = SIN_LUT[((int) a1) & 511] * 1.35f + COS_LUT[((int) a2) & 511] * 0.90f;
+    float phase = ((travelDist + organicWarp) * 0.25f - t * 1.15f) * RAD_TO_LUT;
+    return SIN_LUT[((int) phase) & 511] * 1.60f + 0.28f;
   }
-
 
   private static float evalWaveFromTravelDist(float travelDist, float wx, float wz, float t) {
     float a1 = (wx * 0.032f + wz * 0.028f + travelDist * 0.018f) * RAD_TO_LUT;
@@ -824,9 +825,17 @@ public final class OceanWaveMarkerField {
   public static float evaluateOpenOceanMarkerField(int cx, int cz, float wx, float wz, float t) {
     float fx = (wx - 8.0f) * 0.0625f;
     float fz = (wz - 8.0f) * 0.0625f;
-    int cx0 = Mth.floor(fx);
-    int cz0 = Mth.floor(fz);
-    int slot = getOrBuildWaveGridSlot(cx0, cz0);
+    int cx0 = (int) fx;
+    if (fx < cx0) cx0--;
+    int cz0 = (int) fz;
+    if (fz < cz0) cz0--;
+
+    int slot = ((cz0 & WAVE_GRID_MASK) << 6) | (cx0 & WAVE_GRID_MASK);
+    long key = packChunk(cx0, cz0);
+    if (GRID_CHUNK_KEYS[slot] != key || GRID_SLOT_EPOCH[slot] != waveGridEpoch) {
+      slot = getOrBuildWaveGridSlot(cx0, cz0);
+    }
+
     float d00 = GRID_D00[slot];
     if (0.0f > d00) {
       return evalChunkFlowWave(cx, cz, wx, wz, t);
@@ -840,18 +849,18 @@ public final class OceanWaveMarkerField {
     float travel1 = dTop + (dBot - dTop) * tz;
 
     float b00 = GRID_B00[slot];
-    float bTop = b00 + (GRID_B10[slot] - b00) * tx;
-    float bBot = GRID_B01[slot] + (GRID_B11[slot] - GRID_B01[slot]) * tx;
-    float blend2 = bTop + (bBot - bTop) * tz;
-
-    if (blend2 > 0.01f) {
-      float s00 = GRID_S00[slot];
-      float sTop = s00 + (GRID_S10[slot] - s00) * tx;
-      float sBot = GRID_S01[slot] + (GRID_S11[slot] - GRID_S01[slot]) * tx;
-      float travel2 = sTop + (sBot - sTop) * tz;
-      float k = 28.0f;
-      float h = Mth.clamp(0.5f + 0.5f * (travel2 - travel1) / k, 0.0f, 1.0f);
-      travel1 = Mth.lerp(h, travel2, travel1) - k * h * (1.0f - h);
+    if (b00 > 0.01f || GRID_B10[slot] > 0.01f || GRID_B01[slot] > 0.01f || GRID_B11[slot] > 0.01f) {
+      float bTop = b00 + (GRID_B10[slot] - b00) * tx;
+      float bBot = GRID_B01[slot] + (GRID_B11[slot] - GRID_B01[slot]) * tx;
+      float blend2 = bTop + (bBot - bTop) * tz;
+      if (blend2 > 0.01f) {
+        float s00 = GRID_S00[slot];
+        float sTop = s00 + (GRID_S10[slot] - s00) * tx;
+        float sBot = GRID_S01[slot] + (GRID_S11[slot] - GRID_S01[slot]) * tx;
+        float travel2 = sTop + (sBot - sTop) * tz;
+        float h = Mth.clamp(0.5f + 0.5f * (travel2 - travel1) * 0.035714287f, 0.0f, 1.0f);
+        travel1 = Mth.lerp(h, travel2, travel1) - 28.0f * h * (1.0f - h);
+      }
     }
 
     return evalWaveFromTravelDist(travel1, wx, wz, t);
