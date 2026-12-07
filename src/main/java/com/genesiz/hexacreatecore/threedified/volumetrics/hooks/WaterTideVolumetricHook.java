@@ -63,6 +63,10 @@ public final class WaterTideVolumetricHook {
   private static float lastFrameTimeSeconds = 0.0f;
   private static float lastFrameTideOffset = 0.0f;
 
+
+  private static volatile int liveCenterCx = Integer.MIN_VALUE;
+  private static volatile int liveCenterCz = Integer.MIN_VALUE;
+  private static volatile int liveActiveChunkRadius = 8;
   private static double prevCamX = Double.NaN;
   private static double prevCamZ = Double.NaN;
   private static float smoothedHorizSpeed = 0.0f;
@@ -83,34 +87,34 @@ public final class WaterTideVolumetricHook {
     if (scan == null || !scan.readyToRender) return false;
     if (scan.oceanGrid != null || scan.farQuads != null) return true;
 
-    int centerCx = lastCenterCx;
-    int centerCz = lastCenterCz;
-    int activeRadius = lastActiveChunkRadius;
+    int centerCx = liveCenterCx;
+    int centerCz = liveCenterCz;
+    int activeRadius = liveActiveChunkRadius;
     if (centerCx == Integer.MIN_VALUE || 0 >= activeRadius) return false;
-    return VOXEL_SIM.isChunkBatchReady(sectionX, sectionZ, centerCx, centerCz, activeRadius + 1);
+    return VOXEL_SIM.isChunkBatchReady(sectionX, sectionZ, centerCx, centerCz, activeRadius);
   }
 
   public static boolean checkAndNotifyThreadWaterSuppressed() {
-    long pos = MeshThreadPosTracker.get();
-    if (pos == Long.MIN_VALUE) return false;
-    int worldX = BlockPos.getX(pos);
-    int worldY = BlockPos.getY(pos);
-    int worldZ = BlockPos.getZ(pos);
+    long packedPos = MeshThreadPosTracker.get();
+    if (packedPos == Long.MIN_VALUE) return false;
+    int worldX = BlockPos.getX(packedPos);
+    int worldY = BlockPos.getY(packedPos);
+    int worldZ = BlockPos.getZ(packedPos);
     int chunkX = worldX >> 4;
     int chunkZ = worldZ >> 4;
     long chunkKey = (((long) chunkX) << 32) ^ (chunkZ & 0xFFFFFFFFL);
     WaterTideVoxelSimulator.ChunkScanResult scan = ACTIVE_VANILLA_CHUNKS.get(chunkKey);
     if (scan == null || !scan.readyToRender) return false;
-    if (!scan.isSuppressedAt(worldX, worldY, worldZ, pos)) return false;
+    if (!scan.isSuppressedAt(worldX, worldY, worldZ, packedPos)) return false;
 
     if (scan.oceanGrid != null || scan.farQuads != null) {
       return true;
     }
-    int centerCx = lastCenterCx;
-    int centerCz = lastCenterCz;
-    int activeRadius = lastActiveChunkRadius;
+    int centerCx = liveCenterCx;
+    int centerCz = liveCenterCz;
+    int activeRadius = liveActiveChunkRadius;
     if (centerCx == Integer.MIN_VALUE || 0 >= activeRadius) return false;
-    return VOXEL_SIM.isChunkBatchReady(chunkX, chunkZ, centerCx, centerCz, activeRadius + 1);
+    return VOXEL_SIM.isChunkBatchReady(chunkX, chunkZ, centerCx, centerCz, activeRadius);
   }
 
   public static void clear() {
@@ -132,6 +136,8 @@ public final class WaterTideVolumetricHook {
     lastGameTickProcessed = Long.MIN_VALUE;
     lastCenterCx = Integer.MIN_VALUE;
     lastCenterCz = Integer.MIN_VALUE;
+    liveCenterCx = Integer.MIN_VALUE;
+    liveCenterCz = Integer.MIN_VALUE;
     lastActiveChunkRadius = -1;
     lastTotalChunkRadius = -1;
     prevCamX = Double.NaN;
@@ -338,7 +344,7 @@ public final class WaterTideVolumetricHook {
     }
 
     if (evictedAny || promotedCount > 0) rebuildRenderableQuadList();
-    if (sectionsChanged) activeSectionRevision++;
+    if (sectionsChanged || promotedCount > 0) activeSectionRevision++;
     flushPendingSectionRebuilds(32);
   }
 
@@ -346,10 +352,9 @@ public final class WaterTideVolumetricHook {
     OceanWaveMarkerField.invalidateFastWaveGrid();
     VOXEL_SIM.markTopologyDirty();
     for (var scan : ACTIVE_VANILLA_CHUNKS.values()) {
-      scan.cachedPhaseStep = Integer.MIN_VALUE;
+      scan.oceanSnapshot = null;
     }
   }
-
 
   public static void render(
     PoseStack poseStack, MultiBufferSource bufferSource, ClientLevel level,
@@ -401,6 +406,12 @@ public final class WaterTideVolumetricHook {
 
     int centerCx = Mth.floor(camPos.x) >> 4;
     int centerCz = Mth.floor(camPos.z) >> 4;
+    if (centerCx != liveCenterCx || centerCz != liveCenterCz || activeChunkRadius != liveActiveChunkRadius) {
+      liveCenterCx = centerCx;
+      liveCenterCz = centerCz;
+      liveActiveChunkRadius = activeChunkRadius;
+      activeSectionRevision++;
+    }
 
     float tideOffset = computeTideOffset(level, partialTick);
     lastFrameTimeSeconds = timeSeconds;
@@ -436,10 +447,10 @@ public final class WaterTideVolumetricHook {
     RenderSystem.enableCull();
     RenderSystem.depthMask(false);
 
-    Matrix4f mat = poseStack.last().pose();
-    VertexConsumer vc = bufferSource.getBuffer(RawGeometry.AMBIANCE_VOLUMETRIC);
+    Matrix4f poseMat = poseStack.last().pose();
+    VertexConsumer vertexConsumer = bufferSource.getBuffer(RawGeometry.AMBIANCE_VOLUMETRIC);
     VOXEL_SIM.stepAndRenderAll(
-      vc, mat, level, camPos.x, camPos.y, camPos.z,
+      vertexConsumer, poseMat, level, camPos.x, camPos.y, camPos.z,
       lookX, lookZ, cullBehind,
       centerCx, centerCz, activeChunkRadius,
       tideOffset, timeSeconds, hasWake,
@@ -458,39 +469,48 @@ public final class WaterTideVolumetricHook {
       int[] oceanGrid = scan.oceanGrid;
       if (oceanGrid != null) {
         int baseX = oceanGrid[0], baseZ = oceanGrid[1];
+        int chunkX = baseX >> 4, chunkZ = baseZ >> 4;
+        if (
+          Math.abs(chunkX - centerCx) <= activeChunkRadius &&
+          Math.abs(chunkZ - centerCz) <= activeChunkRadius &&
+          VOXEL_SIM.isChunkBatchReady(chunkX, chunkZ, centerCx, centerCz, activeChunkRadius)
+        ) {
+          continue;
+        }
         float dxChunk = (baseX + 8.0f) - fCamX, dzChunk = (baseZ + 8.0f) - fCamZ;
-        if (cullBehind && -24.0f > (dxChunk * lookX + dzChunk * lookZ)) continue;
+        if (cullBehind && -48.0f > (dxChunk * lookX + dzChunk * lookZ)) continue;
         float waterY = oceanGrid[2];
         int biome = oceanGrid[3], light = oceanGrid[4];
         boolean inRingRange = deepEnabled && (maxRingDistSq >= (dxChunk * dxChunk + dzChunk * dzChunk));
         if (!inRingRange) {
-          emitFallbackFarQuads(vc, mat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
           continue;
         }
-        if (scan.cachedPhaseStep != phaseStep || scan.cachedOceanQuads == null) {
+        var snap = scan.oceanSnapshot;
+        if (snap == null || snap.phaseStep != phaseStep) {
           scheduleAsyncOceanQuadsUpdate(scan, oceanGrid, waterY, biome, light, phaseStep, dict);
         }
-        float[] cachedQuads = scan.cachedOceanQuads;
-        if (cachedQuads == null) {
-          emitFallbackFarQuads(vc, mat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+        if (snap == null) {
+          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
           continue;
         }
-        for (int idx = 0, len = scan.cachedOceanQuadLen; (len - 7) > idx; idx += 8) {
+        float[] cachedQuads = snap.quads;
+        for (int idx = 0, len = snap.length; (len - 7) > idx; idx += 8) {
           int faceType = Float.floatToRawIntBits(cachedQuads[idx + 7]);
           int color = Float.floatToRawIntBits(cachedQuads[idx + 6]);
           float x0 = cachedQuads[idx] - fCamX, y0 = cachedQuads[idx + 1] - fCamY, z0 = cachedQuads[idx + 2] - fCamZ;
           float x1 = cachedQuads[idx + 3] - fCamX, y1 = cachedQuads[idx + 4] - fCamY, z1 = cachedQuads[idx + 5] - fCamZ;
-          if (faceType == 0) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z1, x0, y0, z1, x0, y0, z0, x1, y0, z0, color);
-          else if (faceType == 1) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z1, x0, y0, z0, x0, y1, z0, x0, y1, z1, color);
-          else if (faceType == 2) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, color);
-          else if (faceType == 3) UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, color);
-          else UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, color);
+          if (faceType == 0) UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x1, y0, z1, x0, y0, z1, x0, y0, z0, x1, y0, z0, color);
+          else if (faceType == 1) UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x0, y0, z1, x0, y0, z0, x0, y1, z0, x0, y1, z1, color);
+          else if (faceType == 2) UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0, color);
+          else if (faceType == 3) UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x0, y0, z0, x1, y0, z0, x1, y1, z0, x0, y1, z0, color);
+          else UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0, color);
         }
         continue;
       }
-      emitFallbackFarQuads(vc, mat, scan, 0, 0.0f, 0, 0, 0, fCamX, fCamY, fCamZ, dict);
+      emitFallbackFarQuads(vertexConsumer, poseMat, scan, 0, 0.0f, 0, 0, 0, fCamX, fCamY, fCamZ, dict);
     }
-    OceanWaveMarkerField.renderDebugMarkers(vc, mat, level, camPos.x, camPos.y, camPos.z);
+    OceanWaveMarkerField.renderDebugMarkers(vertexConsumer, poseMat, level, camPos.x, camPos.y, camPos.z);
     if (bufferSource instanceof MultiBufferSource.BufferSource bufSrc) bufSrc.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
     RenderSystem.depthMask(true);
     RenderSystem.enableCull();
@@ -526,8 +546,8 @@ public final class WaterTideVolumetricHook {
 
 
   private static void scheduleAsyncOceanQuadsUpdate(
-    WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
-    float wy, int biome, int light, int targetPhaseStep, WaterTideVolumetricDictionary dict
+    WaterTideVoxelSimulator.ChunkScanResult scan, int[] oceanGrid,
+    float waterY, int biome, int light, int targetPhaseStep, WaterTideVolumetricDictionary dict
   ) {
     if (scan.oceanUpdateInFlight) return;
     scan.oceanUpdateInFlight = true;
@@ -537,22 +557,22 @@ public final class WaterTideVolumetricHook {
 
     WaterTideVoxelSimulator.submitAsyncRenderTask(() -> {
       try {
-        updateCachedOceanQuadsAsync(scan, og, wy, biome, light, timeSeconds, waveSpeed, waveAmp, dict);
-        scan.cachedPhaseStep = targetPhaseStep;
+        updateCachedOceanQuadsAsync(scan, oceanGrid, waterY, biome, light, timeSeconds, waveSpeed, waveAmp, targetPhaseStep, dict);
       } finally {
         scan.oceanUpdateInFlight = false;
       }
     });
   }
 
+
   private static void updateCachedOceanQuadsAsync(
-    WaterTideVoxelSimulator.ChunkScanResult scan, int[] og,
-    float wy, int biome, int light, float timeSeconds, float waveSpeed, float waveAmp,
-    WaterTideVolumetricDictionary dict
+    WaterTideVoxelSimulator.ChunkScanResult scan, int[] oceanGrid,
+    float waterY, int biome, int light, float timeSeconds, float waveSpeed, float waveAmp,
+    int targetPhaseStep, WaterTideVolumetricDictionary dict
   ) {
-    int baseX = og[0], baseZ = og[1];
-    int cx = baseX >> 4, cz = baseZ >> 4;
-    float t = timeSeconds * waveSpeed;
+    int baseX = oceanGrid[0], baseZ = oceanGrid[1];
+    int chunkX = baseX >> 4, chunkZ = baseZ >> 4;
+    float timeScaled = timeSeconds * waveSpeed;
     int[] cellWy = scan.farWaterY;
     int[] cellBiome = scan.farBiome;
     int[] cellLight = scan.farLight;
@@ -569,172 +589,166 @@ public final class WaterTideVolumetricHook {
     FloatArrayList scratch = TLS_QUAD_SCRATCH.get();
     long used0 = 0L, used1 = 0L, used2 = 0L, used3 = 0L;
 
-    for (int lz = 0; lz != 16; lz++) {
-      int rBase = lz << 4;
-      float wz = baseZ + lz + 0.5f;
-      for (int lx = 0; lx != 16; lx++) {
-        int idx = rBase + lx;
+    for (int localZ = 0; localZ != 16; localZ++) {
+      int rowBase = localZ << 4;
+      float worldZ = baseZ + localZ + 0.5f;
+      for (int localX = 0; localX != 16; localX++) {
+        int idx = rowBase + localX;
         if (hasTerrainMask && cellWy[idx] == Integer.MIN_VALUE) {
           ringDeltas[idx] = -99;
           continue;
         }
-        float wx = baseX + lx + 0.5f;
-        float h = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(cx, cz, wx, wz, 1.0f, 5, t, waveAmp);
-        ringDeltas[idx] = (byte) ((h > 1.35f) ? 2 : ((h > 0.58f) ? 1 : ((-0.58f > h) ? -1 : 0)));
+        float worldX = baseX + localX + 0.5f;
+        float height = OceanWaveMarkerField.evaluateOceanOrCoastHeightFast(chunkX, chunkZ, worldX, worldZ, 1.0f, 5, timeScaled, waveAmp);
+        ringDeltas[idx] = (byte) ((height > 1.35f) ? 2 : ((height > 0.58f) ? 1 : ((-0.58f > height) ? -1 : 0)));
       }
     }
 
     scratch.clear();
     float step = WaterTideVoxelSimulator.VOXEL_STEP;
 
-    for (int lz = 0; lz != 16; lz++) {
-      int rBase = lz << 4;
-      for (int lx = 0; lx != 16; lx++) {
-        int idx = rBase + lx;
+    for (int localZ = 0; localZ != 16; localZ++) {
+      int rowBase = localZ << 4;
+      for (int localX = 0; localX != 16; localX++) {
+        int idx = rowBase + localX;
         int delta = ringDeltas[idx];
-        int wIdx = idx >>> 6;
+        int wordIdx = idx >>> 6;
         long bit = 1L << (idx & 63);
-        long uWord = (wIdx == 0) ? used0 : ((wIdx == 1) ? used1 : ((wIdx == 2) ? used2 : used3));
-        if (delta == -99 || (uWord & bit) != 0L) continue;
+        long usedWord = (wordIdx == 0) ? used0 : ((wordIdx == 1) ? used1 : ((wordIdx == 2) ? used2 : used3));
+        if (delta == -99 || (usedWord & bit) != 0L) continue;
 
-        int cWy = hasTerrainMask ? cellWy[idx] : (int) wy;
-        int cBiome = hasTerrainMask ? cellBiome[idx] : biome;
-        int cLight = hasTerrainMask ? cellLight[idx] : light;
+        int cellWaterY = hasTerrainMask ? cellWy[idx] : (int) waterY;
+        int cellBiomeVal = hasTerrainMask ? cellBiome[idx] : biome;
+        int cellLightVal = hasTerrainMask ? cellLight[idx] : light;
 
-        int w = 1;
-        while (16 > (lx + w)) {
-          int nIdx = idx + w;
-          int nw = nIdx >>> 6;
-          long nBit = 1L << (nIdx & 63);
-          long nu = (nw == 0) ? used0 : ((nw == 1) ? used1 : ((nw == 2) ? used2 : used3));
-          if ((nu & nBit) != 0L || ringDeltas[nIdx] != delta) break;
-          if (hasTerrainMask && (cellWy[nIdx] != cWy || cellBiome[nIdx] != cBiome || cellLight[nIdx] != cLight)) break;
-          w++;
+        int runWidth = 1;
+        while (16 > (localX + runWidth)) {
+          int nextIdx = idx + runWidth;
+          int nextWord = nextIdx >>> 6;
+          long nextBit = 1L << (nextIdx & 63);
+          long nextUsed = (nextWord == 0) ? used0 : ((nextWord == 1) ? used1 : ((nextWord == 2) ? used2 : used3));
+          if ((nextUsed & nextBit) != 0L || ringDeltas[nextIdx] != delta) break;
+          if (hasTerrainMask && (cellWy[nextIdx] != cellWaterY || cellBiome[nextIdx] != cellBiomeVal || cellLight[nextIdx] != cellLightVal)) break;
+          runWidth++;
         }
 
-        int d = 1;
+        int runDepth = 1;
         outer:
-        while (16 > (lz + d)) {
-          int nrBase = (lz + d) << 4;
-          for (int dx = 0; dx != w; dx++) {
-            int nIdx = nrBase + lx + dx;
-            int nw = nIdx >>> 6;
-            long nBit = 1L << (nIdx & 63);
-            long nu = (nw == 0) ? used0 : ((nw == 1) ? used1 : ((nw == 2) ? used2 : used3));
-            if ((nu & nBit) != 0L || ringDeltas[nIdx] != delta) break outer;
-            if (hasTerrainMask && (cellWy[nIdx] != cWy || cellBiome[nIdx] != cBiome || cellLight[nIdx] != cLight)) break outer;
+        while (16 > (localZ + runDepth)) {
+          int nextRowBase = (localZ + runDepth) << 4;
+          for (int offX = 0; offX != runWidth; offX++) {
+            int nextIdx = nextRowBase + localX + offX;
+            int nextWord = nextIdx >>> 6;
+            long nextBit = 1L << (nextIdx & 63);
+            long nextUsed = (nextWord == 0) ? used0 : ((nextWord == 1) ? used1 : ((nextWord == 2) ? used2 : used3));
+            if ((nextUsed & nextBit) != 0L || ringDeltas[nextIdx] != delta) break outer;
+            if (hasTerrainMask && (cellWy[nextIdx] != cellWaterY || cellBiome[nextIdx] != cellBiomeVal || cellLight[nextIdx] != cellLightVal)) break outer;
           }
-          d++;
+          runDepth++;
         }
 
-        for (int dz = 0; dz != d; dz++) {
-          int nrBase = (lz + dz) << 4;
-          for (int dx = 0; dx != w; dx++) {
-            int sIdx = nrBase + lx + dx;
-            int sw = sIdx >>> 6;
-            long sBit = 1L << (sIdx & 63);
-            if (sw == 0) used0 |= sBit; else if (sw == 1) used1 |= sBit; else if (sw == 2) used2 |= sBit; else used3 |= sBit;
+        for (int offZ = 0; offZ != runDepth; offZ++) {
+          int nextRowBase = (localZ + offZ) << 4;
+          for (int offX = 0; offX != runWidth; offX++) {
+            int stampIdx = nextRowBase + localX + offX;
+            int stampWord = stampIdx >>> 6;
+            long stampBit = 1L << (stampIdx & 63);
+            if (stampWord == 0) used0 |= stampBit; else if (stampWord == 1) used1 |= stampBit; else if (stampWord == 2) used2 |= stampBit; else used3 |= stampBit;
           }
         }
 
-        if (cBiome != cachedBiome || cLight != cachedLight) {
-          cachedBiome = cBiome;
-          cachedLight = cLight;
-          colSink = dict.sampleVoxelColorFast(cBiome, cLight, 224, 0, 178);
-          colBody = dict.sampleVoxelColorFast(cBiome, cLight, 256, 0, 184);
-          colRise = dict.sampleVoxelColorFast(cBiome, cLight, 286, 12, 188);
-          sideCol = dict.sampleVoxelColorFast(cBiome, cLight, 218, 0, 168);
+        if (cellBiomeVal != cachedBiome || cellLightVal != cachedLight) {
+          cachedBiome = cellBiomeVal;
+          cachedLight = cellLightVal;
+          colSink = dict.sampleVoxelColorFast(cellBiomeVal, cellLightVal, 224, 0, 178);
+          colBody = dict.sampleVoxelColorFast(cellBiomeVal, cellLightVal, 256, 0, 184);
+          colRise = dict.sampleVoxelColorFast(cellBiomeVal, cellLightVal, 286, 12, 188);
+          sideCol = dict.sampleVoxelColorFast(cellBiomeVal, cellLightVal, 218, 0, 168);
         }
 
         int topCol = (delta > 0) ? colRise : ((0 > delta) ? colSink : colBody);
-        float wx0 = baseX + lx, wz0 = baseZ + lz, wx1 = wx0 + w, wz1 = wz0 + d;
-        float yTop = cWy + (14 + delta) * step;
+        float wx0 = baseX + localX, wz0 = baseZ + localZ, wx1 = wx0 + runWidth, wz1 = wz0 + runDepth;
+        float yTop = cellWaterY + (14 + delta) * step;
 
         scratch.add(wx0); scratch.add(yTop); scratch.add(wz0);
         scratch.add(wx1); scratch.add(yTop); scratch.add(wz1);
         scratch.add(Float.intBitsToFloat(topCol)); scratch.add(Float.intBitsToFloat(0));
 
         if (-1 >= delta) continue;
-                for (int dz = 0; dz != d; ) {
-          int ed = sampleRingCellAsync(ringDeltas, lx + w, lz + dz, wx1, wz0 + dz, t, waveAmp);
-          int eBot = (delta > ed) ? Math.max(-1, ed) : 99;
+        for (int offZ = 0; offZ != runDepth; ) {
+          int eastDelta = sampleRingCellAsync(ringDeltas, localX + runWidth, localZ + offZ, wx1, wz0 + offZ, timeScaled, waveAmp);
+          int eastBot = (delta > eastDelta) ? Math.max(-1, eastDelta) : 99;
           int run = 1;
-          while (d > (dz + run)) {
-            int nd = sampleRingCellAsync(ringDeltas, lx + w, lz + dz + run, wx1, wz0 + dz + run, t, waveAmp);
-            if (((delta > nd) ? Math.max(-1, nd) : 99) != eBot) break;
+          while (runDepth > (offZ + run)) {
+            int nextDelta = sampleRingCellAsync(ringDeltas, localX + runWidth, localZ + offZ + run, wx1, wz0 + offZ + run, timeScaled, waveAmp);
+            if (((delta > nextDelta) ? Math.max(-1, nextDelta) : 99) != eastBot) break;
             run++;
           }
-          if (eBot != 99) {
-            float yBot = cWy + (14 + eBot) * step;
-            scratch.add(wx1); scratch.add(yTop); scratch.add(wz0 + dz);
-            scratch.add(wx1); scratch.add(yBot); scratch.add(wz0 + dz + run);
+          if (eastBot != 99) {
+            float yBot = cellWaterY + (14 + eastBot) * step;
+            scratch.add(wx1); scratch.add(yTop); scratch.add(wz0 + offZ);
+            scratch.add(wx1); scratch.add(yBot); scratch.add(wz0 + offZ + run);
             scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(2));
           }
-          dz += run;
+          offZ += run;
         }
-        for (int dz = 0; dz != d; ) {
-          int wd = sampleRingCellAsync(ringDeltas, lx - 1, lz + dz, wx0 - 1, wz0 + dz, t, waveAmp);
-          int wBot = (delta > wd) ? Math.max(-1, wd) : 99;
+        for (int offZ = 0; offZ != runDepth; ) {
+          int westDelta = sampleRingCellAsync(ringDeltas, localX - 1, localZ + offZ, wx0 - 1, wz0 + offZ, timeScaled, waveAmp);
+          int westBot = (delta > westDelta) ? Math.max(-1, westDelta) : 99;
           int run = 1;
-          while (d > (dz + run)) {
-            int nd = sampleRingCellAsync(ringDeltas, lx - 1, lz + dz + run, wx0 - 1, wz0 + dz + run, t, waveAmp);
-            if (((delta > nd) ? Math.max(-1, nd) : 99) != wBot) break;
+          while (runDepth > (offZ + run)) {
+            int nextDelta = sampleRingCellAsync(ringDeltas, localX - 1, localZ + offZ + run, wx0 - 1, wz0 + offZ + run, timeScaled, waveAmp);
+            if (((delta > nextDelta) ? Math.max(-1, nextDelta) : 99) != westBot) break;
             run++;
           }
-          if (wBot != 99) {
-            float yBot = cWy + (14 + wBot) * step;
-            scratch.add(wx0); scratch.add(yTop); scratch.add(wz0 + dz);
-            scratch.add(wx0); scratch.add(yBot); scratch.add(wz0 + dz + run);
+          if (westBot != 99) {
+            float yBot = cellWaterY + (14 + westBot) * step;
+            scratch.add(wx0); scratch.add(yTop); scratch.add(wz0 + offZ);
+            scratch.add(wx0); scratch.add(yBot); scratch.add(wz0 + offZ + run);
             scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(1));
           }
-          dz += run;
+          offZ += run;
         }
-        for (int dx = 0; dx != w; ) {
-          int sd = sampleRingCellAsync(ringDeltas, lx + dx, lz + d, wx0 + dx, wz1, t, waveAmp);
-          int sBot = (delta > sd) ? Math.max(-1, sd) : 99;
+        for (int offX = 0; offX != runWidth; ) {
+          int southDelta = sampleRingCellAsync(ringDeltas, localX + offX, localZ + runDepth, wx0 + offX, wz1, timeScaled, waveAmp);
+          int southBot = (delta > southDelta) ? Math.max(-1, southDelta) : 99;
           int run = 1;
-          while (w > (dx + run)) {
-            int nd = sampleRingCellAsync(ringDeltas, lx + dx + run, lz + d, wx0 + dx + run, wz1, t, waveAmp);
-            if (((delta > nd) ? Math.max(-1, nd) : 99) != sBot) break;
+          while (runWidth > (offX + run)) {
+            int nextDelta = sampleRingCellAsync(ringDeltas, localX + offX + run, localZ + runDepth, wx0 + offX + run, wz1, timeScaled, waveAmp);
+            if (((delta > nextDelta) ? Math.max(-1, nextDelta) : 99) != southBot) break;
             run++;
           }
-          if (sBot != 99) {
-            float yBot = cWy + (14 + sBot) * step;
-            scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz1);
-            scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz1);
+          if (southBot != 99) {
+            float yBot = cellWaterY + (14 + southBot) * step;
+            scratch.add(wx0 + offX); scratch.add(yTop); scratch.add(wz1);
+            scratch.add(wx0 + offX + run); scratch.add(yBot); scratch.add(wz1);
             scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(4));
           }
-          dx += run;
+          offX += run;
         }
-        for (int dx = 0; dx != w; ) {
-          int nd0 = sampleRingCellAsync(ringDeltas, lx + dx, lz - 1, wx0 + dx, wz0 - 1, t, waveAmp);
-          int nBot = (delta > nd0) ? Math.max(-1, nd0) : 99;
+        for (int offX = 0; offX != runWidth; ) {
+          int northDelta = sampleRingCellAsync(ringDeltas, localX + offX, localZ - 1, wx0 + offX, wz0 - 1, timeScaled, waveAmp);
+          int northBot = (delta > northDelta) ? Math.max(-1, northDelta) : 99;
           int run = 1;
-          while (w > (dx + run)) {
-            int nd = sampleRingCellAsync(ringDeltas, lx + dx + run, lz - 1, wx0 + dx + run, wz0 - 1, t, waveAmp);
-            if (((delta > nd) ? Math.max(-1, nd) : 99) != nBot) break;
+          while (runWidth > (offX + run)) {
+            int nextDelta = sampleRingCellAsync(ringDeltas, localX + offX + run, localZ - 1, wx0 + offX + run, wz0 - 1, timeScaled, waveAmp);
+            if (((delta > nextDelta) ? Math.max(-1, nextDelta) : 99) != northBot) break;
             run++;
           }
-          if (nBot != 99) {
-            float yBot = cWy + (14 + nBot) * step;
-            scratch.add(wx0 + dx); scratch.add(yTop); scratch.add(wz0);
-            scratch.add(wx0 + dx + run); scratch.add(yBot); scratch.add(wz0);
+          if (northBot != 99) {
+            float yBot = cellWaterY + (14 + northBot) * step;
+            scratch.add(wx0 + offX); scratch.add(yTop); scratch.add(wz0);
+            scratch.add(wx0 + offX + run); scratch.add(yBot); scratch.add(wz0);
             scratch.add(Float.intBitsToFloat(sideCol)); scratch.add(Float.intBitsToFloat(3));
           }
-          dx += run;
+          offX += run;
         }
       }
     }
     int needed = scratch.size();
-    float[] dst = scan.backOceanQuads;
-    if (dst == null || needed > dst.length) {
-      dst = new float[Math.max(needed, 256)];
-    }
-    float[] prevFront = scan.cachedOceanQuads;
+    float[] dst = new float[needed];
     System.arraycopy(scratch.elements(), 0, dst, 0, needed);
-    scan.cachedOceanQuadLen = needed;
-    scan.cachedOceanQuads = dst;
-    scan.backOceanQuads = (prevFront != null && prevFront.length >= 256) ? prevFront : new float[Math.max(needed, 256)];
+    scan.oceanSnapshot = new WaterTideVoxelSimulator.ChunkScanResult.OceanQuadSnapshot(dst, needed, targetPhaseStep);
   }
 
   private static int sampleRingCellAsync(byte[] ringDeltas, int lx, int lz, float wx, float wz, float t, float waveAmp) {
@@ -774,16 +788,17 @@ public final class WaterTideVolumetricHook {
   }
 
   private static boolean promoteSingleLoadedChunk(
-    ClientLevel level, LevelChunk vanillaChunk, long chunkKey, int cx, int cz,
+    ClientLevel level, LevelChunk vanillaChunk, long chunkKey, int chunkX, int chunkZ,
     boolean wantFullDetail, WaterTideVolumetricDictionary dict
   ) {
     boolean isDirty = DIRTY_VANILLA_CHUNKS.remove(chunkKey);
-    boolean alreadyScanned = ACTIVE_VANILLA_CHUNKS.containsKey(chunkKey);
+    WaterTideVoxelSimulator.ChunkScanResult prevScan = ACTIVE_VANILLA_CHUNKS.get(chunkKey);
+    boolean alreadyScanned = (prevScan != null);
     boolean isCurrentlyFar = FAR_LOD_CHUNKS.contains(chunkKey);
 
     WaterTideVoxelSimulator.ChunkScanResult scan = null;
     if (wantFullDetail && !isDirty) {
-      scan = VOXEL_SIM.restoreBufferedChunk(cx, cz);
+      scan = VOXEL_SIM.restoreBufferedChunk(chunkX, chunkZ);
       if (scan != null) {
         FAR_LOD_CHUNKS.remove(chunkKey);
       }
@@ -791,7 +806,7 @@ public final class WaterTideVolumetricHook {
 
     if (scan == null) {
       if (wantFullDetail) {
-        long existingMask = OceanWaveMarkerField.getChunkMask(cx, cz);
+        long existingMask = OceanWaveMarkerField.getChunkMask(chunkX, chunkZ);
         if ((existingMask & OceanWaveMarkerField.MASK_VALID) == 0L) {
           OceanWaveMarkerField.registerAndResolveChunk(level, vanillaChunk, false);
         }
@@ -799,7 +814,7 @@ public final class WaterTideVolumetricHook {
         FAR_LOD_CHUNKS.remove(chunkKey);
       } else {
         if (alreadyScanned && !isCurrentlyFar) {
-          VOXEL_SIM.removeChunkBricks(cx, cz);
+          VOXEL_SIM.removeChunkBricks(chunkX, chunkZ);
         }
         scan = VOXEL_SIM.scanFarWaterChunk(level, vanillaChunk, dict);
         FAR_LOD_CHUNKS.add(chunkKey);
@@ -808,13 +823,12 @@ public final class WaterTideVolumetricHook {
           int phaseStep = Math.round(lastFrameTimeSeconds * 10.0f);
           updateCachedOceanQuadsAsync(
             scan, oceanGrid, oceanGrid[2], oceanGrid[3], oceanGrid[4],
-            phaseStep * 0.1f, OceanAndCoastWaveRule.frameWaveSpeed, OceanAndCoastWaveRule.frameWaveAmp, dict
+            phaseStep * 0.1f, OceanAndCoastWaveRule.frameWaveSpeed, OceanAndCoastWaveRule.frameWaveAmp, phaseStep, dict
           );
-          scan.cachedPhaseStep = phaseStep;
         }
       }
 
-      long existingMask = OceanWaveMarkerField.getChunkMask(cx, cz);
+      long existingMask = OceanWaveMarkerField.getChunkMask(chunkX, chunkZ);
       boolean hasLandOrShallow = ((existingMask & OceanWaveMarkerField.MASK_VALID) != 0L)
         ? ((existingMask & OceanWaveMarkerField.MASK_HAS_LAND) != 0L)
         : (256 > scan.suppressedPacked.length);
@@ -828,13 +842,12 @@ public final class WaterTideVolumetricHook {
     }
     if (sectionsChanged) activeSectionRevision++;
 
-    if (!alreadyScanned || isDirty) {
-      for (long secKey : scan.dirtySections) {
+    if ((!alreadyScanned || isDirty) && scan.suppressedPacked.length > 0) {
+      for (long secKey : scan.waterSections) {
         PENDING_DIRTY_SECTIONS.add(secKey);
       }
     }
     return true;
   }
-
 
 }
