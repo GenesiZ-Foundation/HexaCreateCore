@@ -394,8 +394,15 @@ public final class WaterTideVolumetricHook {
       }
     }
 
+    int seaLevel = level.getSeaLevel();
+    float submergeDepth = (float) (seaLevel - camPos.y);
+    float voxelAlphaMult = (submergeDepth > 5.0f) ? Mth.clamp((10.0f - submergeDepth) * 0.2f, 0.0f, 1.0f) : 1.0f;
+
     LIGHT_PROBE.set(Mth.floor(camPos.x), Mth.floor(camPos.y), Mth.floor(camPos.z));
-    if (camPos.y < (level.getSeaLevel() - 4.0) && level.getBrightness(LightLayer.SKY, LIGHT_PROBE) == 0) {
+    boolean inDarkCave = camPos.y < (seaLevel - 4.0)
+      && !level.getFluidState(LIGHT_PROBE).is(net.minecraft.tags.FluidTags.WATER)
+      && level.getBrightness(LightLayer.SKY, LIGHT_PROBE) == 0;
+    if (inDarkCave || 0.004f >= voxelAlphaMult) {
       flushPendingSectionRebuilds(8);
       return;
     }
@@ -431,7 +438,6 @@ public final class WaterTideVolumetricHook {
     }
 
     if (ACTIVE_VANILLA_CHUNKS.isEmpty()) return;
-
     float wakeMult = AmbianceClientSettings.getPlayerWakeMultiplier();
     boolean hasWake = AmbiancePlayerWake.valid && wakeMult > 0.0f;
 
@@ -440,11 +446,13 @@ public final class WaterTideVolumetricHook {
     float lookLen = Mth.sqrt(lookX * lookX + lookZ * lookZ);
     if (lookLen > 1.0e-4f) { lookX /= lookLen; lookZ /= lookLen; }
     boolean cullBehind = (lookLen > 0.25f) && (camera.getXRot() > -65.0f);
+    boolean isUnderwater = submergeDepth > 0.0f;
 
     RenderSystem.enableDepthTest();
     RenderSystem.enableBlend();
     RenderSystem.defaultBlendFunc();
-    RenderSystem.enableCull();
+    if (isUnderwater) RenderSystem.disableCull();
+    else RenderSystem.enableCull();
     RenderSystem.depthMask(false);
 
     Matrix4f poseMat = poseStack.last().pose();
@@ -453,7 +461,7 @@ public final class WaterTideVolumetricHook {
       vertexConsumer, poseMat, level, camPos.x, camPos.y, camPos.z,
       lookX, lookZ, cullBehind,
       centerCx, centerCz, activeChunkRadius,
-      tideOffset, timeSeconds, hasWake,
+      tideOffset, timeSeconds, voxelAlphaMult, hasWake,
       (float) AmbiancePlayerWake.posX, (float) AmbiancePlayerWake.posY, (float) AmbiancePlayerWake.posZ,
       AmbiancePlayerWake.horizSpeed * wakeMult, dict
     );
@@ -483,7 +491,7 @@ public final class WaterTideVolumetricHook {
         int biome = oceanGrid[3], light = oceanGrid[4];
         boolean inRingRange = deepEnabled && (maxRingDistSq >= (dxChunk * dxChunk + dzChunk * dzChunk));
         if (!inRingRange) {
-          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, voxelAlphaMult, dict);
           continue;
         }
         var snap = scan.oceanSnapshot;
@@ -491,13 +499,13 @@ public final class WaterTideVolumetricHook {
           scheduleAsyncOceanQuadsUpdate(scan, oceanGrid, waterY, biome, light, phaseStep, dict);
         }
         if (snap == null) {
-          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, dict);
+          emitFallbackFarQuads(vertexConsumer, poseMat, scan, baseX, waterY, baseZ, biome, light, fCamX, fCamY, fCamZ, voxelAlphaMult, dict);
           continue;
         }
         float[] cachedQuads = snap.quads;
         for (int idx = 0, len = snap.length; (len - 7) > idx; idx += 8) {
           int faceType = Float.floatToRawIntBits(cachedQuads[idx + 7]);
-          int color = Float.floatToRawIntBits(cachedQuads[idx + 6]);
+          int color = scaleQuadAlpha(Float.floatToRawIntBits(cachedQuads[idx + 6]), voxelAlphaMult);
           float x0 = cachedQuads[idx] - fCamX, y0 = cachedQuads[idx + 1] - fCamY, z0 = cachedQuads[idx + 2] - fCamZ;
           float x1 = cachedQuads[idx + 3] - fCamX, y1 = cachedQuads[idx + 4] - fCamY, z1 = cachedQuads[idx + 5] - fCamZ;
           if (faceType == 0) UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x1, y0, z1, x0, y0, z1, x0, y0, z0, x1, y0, z0, color);
@@ -508,7 +516,7 @@ public final class WaterTideVolumetricHook {
         }
         continue;
       }
-      emitFallbackFarQuads(vertexConsumer, poseMat, scan, 0, 0.0f, 0, 0, 0, fCamX, fCamY, fCamZ, dict);
+      emitFallbackFarQuads(vertexConsumer, poseMat, scan, 0, 0.0f, 0, 0, 0, fCamX, fCamY, fCamZ, voxelAlphaMult, dict);
     }
     OceanWaveMarkerField.renderDebugMarkers(vertexConsumer, poseMat, level, camPos.x, camPos.y, camPos.z);
     if (bufferSource instanceof MultiBufferSource.BufferSource bufSrc) bufSrc.endBatch(RawGeometry.AMBIANCE_VOLUMETRIC);
@@ -517,30 +525,32 @@ public final class WaterTideVolumetricHook {
   }
 
 
+
   private static void emitFallbackFarQuads(
-    VertexConsumer vc, Matrix4f mat, WaterTideVoxelSimulator.ChunkScanResult scan,
-    int baseX, float wy, int baseZ, int biome, int light,
-    float fCamX, float fCamY, float fCamZ, WaterTideVolumetricDictionary dict
+    VertexConsumer vertexConsumer, Matrix4f poseMat, WaterTideVoxelSimulator.ChunkScanResult scan,
+    int baseX, float waterY, int baseZ, int biome, int light,
+    float fCamX, float fCamY, float fCamZ, float alphaMult, WaterTideVolumetricDictionary dict
   ) {
-    float[] fq = scan.farQuads;
-    if (fq != null && fq.length >= 8) {
-      int lastB = Integer.MIN_VALUE, lastL = Integer.MIN_VALUE, lastCol = 0;
-      for (int i = 0, n = fq.length; (n - 7) > i; i += 8) {
-        int b = Float.floatToRawIntBits(fq[i + 5]), l = Float.floatToRawIntBits(fq[i + 6]);
-        if (b != lastB || l != lastL) {
-          lastB = b;
-          lastL = l;
-          lastCol = dict.sampleVoxelColorFast(b, l, 256, 0, 184);
+    float[] farQuads = scan.farQuads;
+    if (farQuads != null && farQuads.length >= 8) {
+      int lastBiome = Integer.MIN_VALUE, lastLight = Integer.MIN_VALUE, lastColor = 0;
+      for (int idx = 0, len = farQuads.length; (len - 7) > idx; idx += 8) {
+        int cellBiome = Float.floatToRawIntBits(farQuads[idx + 5]);
+        int cellLight = Float.floatToRawIntBits(farQuads[idx + 6]);
+        if (cellBiome != lastBiome || cellLight != lastLight) {
+          lastBiome = cellBiome;
+          lastLight = cellLight;
+          lastColor = scaleQuadAlpha(dict.sampleVoxelColorFast(cellBiome, cellLight, 256, 0, 184), alphaMult);
         }
-        float x0 = fq[i] - fCamX, yTop = (fq[i + 1] - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = fq[i + 2] - fCamZ;
-        float x1 = fq[i + 3] - fCamX, z1 = fq[i + 4] - fCamZ;
-        UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, lastCol);
+        float x0 = farQuads[idx] - fCamX, yTop = (farQuads[idx + 1] - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = farQuads[idx + 2] - fCamZ;
+        float x1 = farQuads[idx + 3] - fCamX, z1 = farQuads[idx + 4] - fCamZ;
+        UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x1, yTop, z1, x0, yTop, z1, x0, yTop, z0, x1, yTop, z0, lastColor);
       }
       return;
     }
-    int col = dict.sampleVoxelColorFast(biome, light, 256, 0, 184);
-    float x0 = baseX - fCamX, yTop = (wy - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = baseZ - fCamZ;
-    UnifiedVolumetricEngine.renderColorVoxelQuad(vc, mat, x0 + 16.0f, yTop, z0 + 16.0f, x0, yTop, z0 + 16.0f, x0, yTop, z0, x0 + 16.0f, yTop, z0, col);
+    int color = scaleQuadAlpha(dict.sampleVoxelColorFast(biome, light, 256, 0, 184), alphaMult);
+    float x0 = baseX - fCamX, yTop = (waterY - fCamY) + 14.0f * WaterTideVoxelSimulator.VOXEL_STEP, z0 = baseZ - fCamZ;
+    UnifiedVolumetricEngine.renderColorVoxelQuad(vertexConsumer, poseMat, x0 + 16.0f, yTop, z0 + 16.0f, x0, yTop, z0 + 16.0f, x0, yTop, z0, x0 + 16.0f, yTop, z0, color);
   }
 
 
@@ -848,6 +858,13 @@ public final class WaterTideVolumetricHook {
       }
     }
     return true;
+  }
+
+
+  private static int scaleQuadAlpha(int packedColor, float alphaMult) {
+    if (alphaMult >= 0.999f) return packedColor;
+    int scaledAlpha = Mth.clamp(Math.round(((packedColor >>> 24) & 0xFF) * alphaMult), 0, 255);
+    return (scaledAlpha << 24) | (packedColor & 0x00FFFFFF);
   }
 
 }
